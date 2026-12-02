@@ -24,7 +24,8 @@ use std::sync::Arc;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 use crate::arrow::delete_filter::{DeleteFilter, is_equality_delete};
 use crate::arrow::{
-    ArrowReaderBuilder, CombinedIncrementalScanResult, StreamsInto, UnzippedIncrementalScanResult,
+    ArrowReader, ArrowReaderBuilder, ArrowReaderOptions, CombinedIncrementalScanResult,
+    StreamsInto, UnzippedIncrementalScanResult,
 };
 use crate::delete_file_index::DeleteFileIndex;
 use crate::io::FileIO;
@@ -820,20 +821,26 @@ impl IncrementalTableScan {
         Ok((append_stream, delete_stream))
     }
 
+    /// The reader for this scan's files. Unlike [`crate::scan::TableScan::to_arrow`], an
+    /// incremental scan keeps carrying its reader settings itself.
+    fn arrow_reader(&self) -> ArrowReader {
+        let options = ArrowReaderOptions::builder()
+            .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
+            .with_row_group_filtering_enabled(true)
+            .with_row_selection_enabled(true)
+            .with_bloom_filter_enabled(self.bloom_filter_enabled);
+        let options = match self.batch_size {
+            Some(batch_size) => options.with_batch_size(batch_size).build(),
+            None => options.build(),
+        };
+        ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
+            .with_options(options)
+            .build()
+    }
+
     /// Returns a [`CombinedIncrementalScanResult`] for this incremental table scan.
     pub async fn to_arrow(&self) -> Result<CombinedIncrementalScanResult> {
-        let mut arrow_reader_builder =
-            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
-                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
-                .with_row_group_filtering_enabled(true)
-                .with_row_selection_enabled(true)
-                .with_bloom_filter_enabled(self.bloom_filter_enabled);
-
-        if let Some(batch_size) = self.batch_size {
-            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
-        }
-
-        let arrow_reader = arrow_reader_builder.build();
+        let arrow_reader = self.arrow_reader();
         let file_scan_task_stream = self.plan_files().await?;
         file_scan_task_stream.stream(arrow_reader)
     }
@@ -842,18 +849,7 @@ impl IncrementalTableScan {
     /// This result contains separate streams for appended and deleted record batches,
     /// together with scan metrics.
     pub async fn to_unzipped_arrow(&self) -> Result<UnzippedIncrementalScanResult> {
-        let mut arrow_reader_builder =
-            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
-                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
-                .with_row_group_filtering_enabled(true)
-                .with_row_selection_enabled(true)
-                .with_bloom_filter_enabled(self.bloom_filter_enabled);
-
-        if let Some(batch_size) = self.batch_size {
-            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
-        }
-
-        let arrow_reader = arrow_reader_builder.build();
+        let arrow_reader = self.arrow_reader();
         let file_scan_task_stream = self.plan_files().await?;
         file_scan_task_stream.stream(arrow_reader)
     }

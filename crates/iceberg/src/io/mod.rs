@@ -55,7 +55,7 @@ mod storage_credential;
 
 pub use file_io::*;
 pub use storage::*;
-pub use storage_credential::{MetadataLocation, StorageCredential, StorageCredentialsLoader};
+pub use storage_credential::{MetadataLocation, StorageCredentialsLoader};
 
 pub(crate) mod object_cache;
 

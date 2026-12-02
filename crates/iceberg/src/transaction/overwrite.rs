@@ -16,21 +16,23 @@
 // under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{Result, invalid_data};
 use crate::spec::{
-    DataFile, FormatVersion, ManifestContentType, ManifestEntry, ManifestFile,
-    ManifestWriterBuilder, Operation,
+    DataContentType, DataFile, FormatVersion, Manifest, ManifestContentType, ManifestEntry,
+    ManifestFile, ManifestWriterBuilder, Operation,
 };
 use crate::table::Table;
+use crate::transaction::action::CommitStatus;
+use crate::transaction::snapshot::simple::{validated_added_data_files, write_added_manifest};
 use crate::transaction::snapshot::{
-    DefaultManifestProcess, SnapshotProduceOperation, SnapshotProducer,
+    SnapshotCommitInput, generate_snapshot_id, manifest_list_path, manifest_path,
+    validate_files_not_live, write_snapshot_commit,
 };
-use crate::transaction::{ActionCommit, TransactionAction};
+use crate::transaction::{ActionCommit, Transaction, TransactionAction};
 use crate::{Error, ErrorKind, TableRequirement};
 
 /// OverwriteAction is a transaction action for overwriting data files in the table.
@@ -38,6 +40,7 @@ use crate::{Error, ErrorKind, TableRequirement};
 /// Creates a snapshot with `Operation::Overwrite` semantics — adds new data files and
 /// optionally removes existing data files by rewriting affected manifests with those
 /// entries marked as `ManifestStatus::Deleted`.
+#[derive(Clone)]
 pub struct OverwriteAction {
     check_duplicate: bool,
     commit_uuid: Option<Uuid>,
@@ -108,6 +111,10 @@ impl OverwriteAction {
     /// your own `TableRequirement::RefSnapshotIdMatch` here. Any other requirement kind (schema id,
     /// partition spec id, sort order id, ...) is added alongside the derived ones. Calling
     /// this more than once accumulates requirements rather than replacing the whole set.
+    ///
+    /// Supplied requirements are not checked against the in-memory table, only by the catalog,
+    /// and they take precedence over any requirement another action in the same transaction
+    /// derives for the same value.
     pub fn assert_requirements(
         mut self,
         requirements: impl IntoIterator<Item = TableRequirement>,
@@ -115,247 +122,309 @@ impl OverwriteAction {
         self.extra_requirements.extend(requirements);
         self
     }
-}
 
-#[async_trait]
-impl TransactionAction for OverwriteAction {
-    async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
+    fn validate(&self, table: &Table) -> Result<()> {
+        if self.added_data_files.is_empty()
+            && self.snapshot_properties.is_empty()
+            && self.deleted_data_files.is_empty()
+        {
+            // A delete-only overwrite (no added files, no properties, but with deleted files)
+            // is valid per the Iceberg spec: the affected manifests are rewritten with those
+            // entries marked deleted.
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "No added data files, deleted data files or snapshot properties found for an overwrite",
+            ));
+        }
         if !self.deleted_data_files.is_empty() && table.metadata().current_snapshot().is_none() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
                 "Cannot delete data files from a table with no current snapshot",
             ));
         }
+        if let Some(data_file) = self
+            .added_data_files
+            .iter()
+            .find(|f| f.content_type() != DataContentType::Data)
+        {
+            return Err(invalid_data!(
+                "Only data content type is allowed for overwrite, got {:?} for {}",
+                data_file.content_type(),
+                data_file.file_path()
+            ));
+        }
+        Ok(())
+    }
+}
 
-        let snapshot_producer = SnapshotProducer::new(
-            table,
-            self.commit_uuid.unwrap_or_else(Uuid::now_v7),
-            self.snapshot_properties.clone(),
-            self.added_data_files.clone(),
-            self.deleted_data_files.clone(),
-            self.extra_requirements.clone(),
-        );
+/// State an [`OverwriteAction`] keeps across the attempts of one `Transaction::commit`.
+///
+/// The snapshot id and commit UUID stay the same across attempts, while each attempt writes
+/// its manifests and manifest list under fresh names, since a retry rebuilds them against the
+/// refreshed table.
+pub(crate) struct OverwriteState {
+    commit_uuid: Uuid,
+    snapshot_id: Option<i64>,
+    attempt: u64,
+    manifest_counter: u64,
+}
 
-        snapshot_producer.validate_added_data_files()?;
+impl OverwriteState {
+    fn next_manifest_path(&mut self, table: &Table) -> Result<String> {
+        let path = manifest_path(table, self.commit_uuid, self.manifest_counter)?;
+        self.manifest_counter += 1;
+        Ok(path)
+    }
+}
 
+#[async_trait]
+impl TransactionAction for OverwriteAction {
+    type State = OverwriteState;
+
+    fn new_state(&self) -> OverwriteState {
+        OverwriteState {
+            commit_uuid: self.commit_uuid.unwrap_or_else(Uuid::now_v7),
+            snapshot_id: None,
+            attempt: 0,
+            manifest_counter: 0,
+        }
+    }
+
+    async fn commit(&self, state: &mut OverwriteState, table: &Table) -> Result<ActionCommit> {
+        self.validate(table)?;
+        let added_groups = validated_added_data_files(table, &self.added_data_files)?;
         if self.check_duplicate {
-            snapshot_producer.validate_duplicate_files().await?;
+            validate_files_not_live(table, &self.added_data_files).await?;
         }
 
-        let deleted_file_paths: HashSet<String> = self
+        let snapshot_id = *state
+            .snapshot_id
+            .get_or_insert_with(|| generate_snapshot_id(table));
+
+        let deleted_file_paths: HashSet<&str> = self
             .deleted_data_files
             .iter()
-            .map(|f| f.file_path.clone())
+            .map(|f| f.file_path())
             .collect();
+        let (mut manifests, removed_files) =
+            existing_manifests(table, state, snapshot_id, &deleted_file_paths).await?;
 
-        let snapshot_id = snapshot_producer.snapshot_id();
-        snapshot_producer
-            .commit(
-                OverwriteOperation {
-                    deleted_file_paths,
+        for group in added_groups {
+            let path = state.next_manifest_path(table)?;
+            manifests.push(
+                write_added_manifest(
+                    table,
+                    path,
                     snapshot_id,
-                },
-                DefaultManifestProcess,
-            )
-            .await
+                    group.partition_spec,
+                    &group.data_files,
+                )
+                .await?,
+            );
+        }
+
+        let manifest_list_path =
+            manifest_list_path(table, snapshot_id, state.attempt, state.commit_uuid)?;
+        state.attempt += 1;
+
+        let mut action_commit = write_snapshot_commit(table, SnapshotCommitInput {
+            snapshot_id,
+            manifest_list_path,
+            operation: Operation::Overwrite,
+            properties: self.snapshot_properties.clone(),
+            added_files: &self.added_data_files,
+            removed_files: &removed_files,
+            manifests,
+            // The added and removed files are exact, so the summary's computed counts are
+            // already correct: never replace them with "everything in the previous snapshot
+            // was removed".
+            truncate_full_table: false,
+        })
+        .await?;
+
+        // Caller-supplied requirements are intentionally *not* locally checked against
+        // `table`: the whole reason to supply one is that it may assert a base other than
+        // whatever this in-memory `Table` currently reports (e.g. a pinned base that a retry
+        // must keep asserting even though a fresher load of the table has since moved past
+        // it). Only the derived requirements, which are read straight off `table` and so can
+        // never disagree with it, are locally checked; that check is a self-consistency
+        // safeguard across the actions of one transaction, not a substitute for the
+        // catalog's own requirement check. A supplied requirement replaces a derived one on
+        // the same value.
+        let updates = action_commit.take_updates();
+        let derived_requirements = action_commit
+            .take_requirements()
+            .into_iter()
+            .filter(|derived| {
+                !self
+                    .extra_requirements
+                    .iter()
+                    .any(|supplied| Transaction::asserts_same_value(supplied, derived))
+            })
+            .collect();
+        Ok(ActionCommit::new(updates, derived_requirements)
+            .with_unchecked_requirements(self.extra_requirements.clone()))
+    }
+
+    async fn cleanup(self, _state: OverwriteState, _table: &Table, _status: CommitStatus) {
+        // TODO(#3417): remove the uncommitted manifests and manifest lists once terminal
+        // cleanup is wired up, as for `FastAppendAction`.
     }
 }
 
-struct OverwriteOperation {
-    deleted_file_paths: HashSet<String>,
+/// The current snapshot's manifests, with every manifest that holds a live entry for one of
+/// `deleted_file_paths` rewritten to mark those entries deleted, and the data files this
+/// actually removes.
+///
+/// Only files that are live in the current snapshot are removed and reported, so the summary
+/// counts what this commit deleted rather than what the caller asked for.
+async fn existing_manifests(
+    table: &Table,
+    state: &mut OverwriteState,
     snapshot_id: i64,
-}
+    deleted_file_paths: &HashSet<&str>,
+) -> Result<(Vec<ManifestFile>, Vec<DataFile>)> {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
+        return Ok((vec![], vec![]));
+    };
 
-impl SnapshotProduceOperation for OverwriteOperation {
-    fn operation(&self) -> Operation {
-        Operation::Overwrite
-    }
+    let manifest_list = table.manifest_list_reader(snapshot).load().await?;
+    let mut manifests = Vec::new();
+    let mut removed_files = Vec::new();
 
-    // `OverwriteAction` always works from an explicit, exact list of added/deleted data
-    // files, so the snapshot summary's computed added/removed counts are already correct
-    // -- never truncate them to "everything in the previous snapshot was removed."
-    fn truncate_full_table(&self) -> bool {
-        false
-    }
-
-    async fn delete_entries(
-        &self,
-        _snapshot_produce: &SnapshotProducer<'_>,
-    ) -> Result<Vec<ManifestEntry>> {
-        Ok(vec![])
-    }
-
-    async fn existing_manifest(
-        &self,
-        snapshot_produce: &SnapshotProducer<'_>,
-    ) -> Result<Vec<ManifestFile>> {
-        let Some(snapshot) = snapshot_produce.table.metadata().current_snapshot() else {
-            return Ok(vec![]);
-        };
-
-        let manifest_list = snapshot_produce
-            .table
-            .manifest_list_reader(snapshot)
-            .load()
-            .await?;
-
-        if self.deleted_file_paths.is_empty() {
-            return Ok(manifest_list
-                .entries()
-                .iter()
-                .filter(|entry| {
-                    entry.has_added_files()
-                        || entry.has_existing_files()
-                        || entry.has_deleted_files()
-                })
-                .cloned()
-                .collect());
+    for manifest_file in manifest_list.entries() {
+        // Keep delete-only manifests too: they record which files were removed and must
+        // persist across snapshots until `expire_snapshots` cleans them up.
+        if !manifest_file.has_added_files()
+            && !manifest_file.has_existing_files()
+            && !manifest_file.has_deleted_files()
+        {
+            continue;
         }
 
-        let mut result = Vec::new();
-        // Shared across every manifest rewritten by this one commit, so rewritten
-        // manifest names stay unique within the commit without needing a fresh random
-        // UUID per manifest (see `rewrite_manifest`).
-        let mut rewrite_counter: u64 = 0;
-
-        for manifest_file in manifest_list.entries() {
-            if !manifest_file.has_added_files()
-                && !manifest_file.has_existing_files()
-                && !manifest_file.has_deleted_files()
-            {
-                continue;
-            }
-
-            let manifest = snapshot_produce
-                .table
-                .manifest_reader()
-                .read(manifest_file)
-                .await?;
-
-            let has_deletes = manifest.entries().iter().any(|entry| {
-                entry.is_alive() && self.deleted_file_paths.contains(entry.file_path())
-            });
-
-            if has_deletes {
-                let rewritten = self
-                    .rewrite_manifest(snapshot_produce, manifest_file, &manifest, rewrite_counter)
-                    .await?;
-                rewrite_counter += 1;
-                result.push(rewritten);
-            } else {
-                result.push(manifest_file.clone());
-            }
+        if deleted_file_paths.is_empty() {
+            manifests.push(manifest_file.clone());
+            continue;
         }
 
-        Ok(result)
+        let manifest = table.manifest_reader().read(manifest_file).await?;
+        let has_deletes = manifest
+            .entries()
+            .iter()
+            .any(|entry| entry.is_alive() && deleted_file_paths.contains(entry.file_path()));
+
+        if has_deletes {
+            let path = state.next_manifest_path(table)?;
+            manifests.push(
+                rewrite_manifest(
+                    table,
+                    path,
+                    snapshot_id,
+                    manifest_file,
+                    &manifest,
+                    deleted_file_paths,
+                    &mut removed_files,
+                )
+                .await?,
+            );
+        } else {
+            manifests.push(manifest_file.clone());
+        }
     }
+
+    Ok((manifests, removed_files))
 }
 
-impl OverwriteOperation {
-    /// Rewrite a manifest, marking entries whose file paths are in `deleted_file_paths`
-    /// as `ManifestStatus::Deleted`. `index` disambiguates this manifest's name from
-    /// others rewritten by the same commit (see `rewrite_counter` in `existing_manifest`).
-    async fn rewrite_manifest(
-        &self,
-        snapshot_produce: &SnapshotProducer<'_>,
-        manifest_file: &ManifestFile,
-        manifest: &crate::spec::Manifest,
-        index: u64,
-    ) -> Result<ManifestFile> {
-        let table = snapshot_produce.table;
+/// Rewrite a manifest, marking live entries whose file paths are in `deleted_file_paths`
+/// as `ManifestStatus::Deleted` and appending their data files to `removed_files`.
+///
+/// Entries an earlier snapshot already deleted are dropped rather than carried forward, as
+/// Java's manifest filter does: a manifest written by this commit records only this commit's
+/// deletions, which keeps its deleted-files count equal to what this commit removed.
+#[allow(clippy::too_many_arguments)]
+async fn rewrite_manifest(
+    table: &Table,
+    path: String,
+    snapshot_id: i64,
+    manifest_file: &ManifestFile,
+    manifest: &Manifest,
+    deleted_file_paths: &HashSet<&str>,
+    removed_files: &mut Vec<DataFile>,
+) -> Result<ManifestFile> {
+    let output_file = table.file_io().new_output(&path)?;
+    // Derive schema and partition spec from the manifest being rewritten itself, not the
+    // table's current/default ones: if the table has since undergone schema or partition
+    // evolution, stamping the current schema-id/partition-spec-id onto entries written under
+    // an older one would misrepresent them and cause implementations that respect the
+    // manifest's own schema-id (e.g. Java, PyIceberg) to misread them.
+    let partition_spec = manifest.metadata().partition_spec().clone();
+    let schema = manifest.metadata().schema().clone();
 
-        // Match the naming/location convention `SnapshotProducer::new_manifest_writer`
-        // uses for newly-written manifests: `metadata_location()` (which, unlike a bare
-        // `location()`, respects a configured `write.metadata.path`) and the commit's own
-        // UUID, so every manifest touched by one commit is identifiable by that UUID
-        // rather than each rewritten manifest getting its own unrelated random one.
-        let new_manifest_path = format!(
-            "{}/{}-m-overwrite-{}.avro",
-            table.metadata().metadata_location()?,
-            snapshot_produce.commit_uuid(),
-            index,
-        );
-        let output_file = table.file_io().new_output(&new_manifest_path)?;
-        // Derive schema and partition spec from the manifest being rewritten itself,
-        // not the table's current/default ones: if the table has since undergone schema
-        // or partition evolution, stamping the current schema-id/partition-spec-id onto
-        // entries written under an older one would misrepresent them and cause
-        // implementations that respect the manifest's own schema-id (e.g. Java,
-        // PyIceberg) to misread them.
-        let partition_spec = manifest.metadata().partition_spec().clone();
-        let schema = manifest.metadata().schema().clone();
-
-        // Preserve the original manifest's own encryption key when rewriting it, rather
-        // than generating a new one, so the rewritten manifest stays decryptable the same
-        // way the original was.
-        let builder = match &manifest_file.key_metadata {
-            Some(key_metadata_bytes) => {
-                let key_metadata =
-                    crate::encryption::StandardKeyMetadata::decode(key_metadata_bytes)?;
-                let encrypted_output =
-                    crate::encryption::EncryptedOutputFile::new(output_file, key_metadata);
-                ManifestWriterBuilder::new_from_encrypted(
-                    encrypted_output,
-                    Some(self.snapshot_id),
-                    schema,
-                    partition_spec,
-                )?
-            }
-            None => ManifestWriterBuilder::new(
-                output_file,
-                Some(self.snapshot_id),
+    // Preserve the original manifest's own encryption key when rewriting it, rather than
+    // generating a new one, so the rewritten manifest stays decryptable the same way the
+    // original was.
+    let builder = match &manifest_file.key_metadata {
+        Some(key_metadata_bytes) => {
+            let key_metadata = crate::encryption::StandardKeyMetadata::decode(key_metadata_bytes)?;
+            let encrypted_output =
+                crate::encryption::EncryptedOutputFile::new(output_file, key_metadata);
+            ManifestWriterBuilder::new_from_encrypted(
+                encrypted_output,
+                Some(snapshot_id),
                 schema,
                 partition_spec,
-            ),
-        };
-
-        let mut writer = match table.metadata().format_version() {
-            FormatVersion::V1 => builder.build_v1(),
-            FormatVersion::V2 => match manifest_file.content {
-                ManifestContentType::Data => builder.build_v2_data(),
-                ManifestContentType::Deletes => builder.build_v2_deletes(),
-            },
-            FormatVersion::V3 => match manifest_file.content {
-                ManifestContentType::Data => builder.build_v3_data(),
-                ManifestContentType::Deletes => builder.build_v3_deletes(),
-            },
-        };
-
-        for entry in manifest.entries() {
-            if entry.is_alive() && self.deleted_file_paths.contains(entry.file_path()) {
-                let mut deleted: ManifestEntry = (**entry).clone();
-                deleted.snapshot_id = Some(self.snapshot_id);
-                writer.add_deleted_entry(deleted)?;
-            } else if !entry.is_alive() {
-                // Already deleted by a prior snapshot. Preserve it as a tombstone via
-                // add_deleted_entry (which keeps its original snapshot_id, since we
-                // don't touch it here) rather than add_existing_entry, which
-                // unconditionally resets status to Existing and would resurrect this
-                // file as live data.
-                let cloned: ManifestEntry = (**entry).clone();
-                writer.add_deleted_entry(cloned)?;
-            } else {
-                let cloned: ManifestEntry = (**entry).clone();
-                writer.add_existing_entry(cloned)?;
-            }
+            )?
         }
+        None => ManifestWriterBuilder::new(output_file, Some(snapshot_id), schema, partition_spec),
+    };
 
-        writer.write_manifest_file().await
+    let mut writer = match table.metadata().format_version() {
+        FormatVersion::V1 => builder.build_v1(),
+        FormatVersion::V2 => match manifest_file.content {
+            ManifestContentType::Data => builder.build_v2_data(),
+            ManifestContentType::Deletes => builder.build_v2_deletes(),
+        },
+        FormatVersion::V3 => match manifest_file.content {
+            ManifestContentType::Data => builder.build_v3_data(),
+            ManifestContentType::Deletes => builder.build_v3_deletes(),
+        },
+    };
+
+    for entry in manifest.entries() {
+        if !entry.is_alive() {
+            continue;
+        }
+        let entry: ManifestEntry = (**entry).clone();
+        if deleted_file_paths.contains(entry.file_path()) {
+            removed_files.push(entry.data_file().clone());
+            let mut deleted = entry;
+            deleted.snapshot_id = Some(snapshot_id);
+            writer.add_deleted_entry(deleted)?;
+        } else {
+            writer.add_existing_entry(entry)?;
+        }
     }
+
+    writer.write_manifest_file().await
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH, ManifestStatus,
         Operation, SnapshotRef, Struct,
     };
+    use crate::table::Table;
     use crate::transaction::tests::make_v2_minimal_table;
-    use crate::transaction::{Transaction, TransactionAction};
+    use crate::transaction::{ActionCommit, OverwriteAction, Transaction, TransactionAction};
     use crate::{TableRequirement, TableUpdate};
+
+    async fn commit_once(action: &OverwriteAction, table: &Table) -> crate::Result<ActionCommit> {
+        let mut state = action.new_state();
+        action.commit(&mut state, table).await
+    }
 
     fn test_data_file(path: &str, partition_spec_id: i32) -> crate::spec::DataFile {
         DataFileBuilder::default()
@@ -375,7 +444,7 @@ mod tests {
         let table = make_v2_minimal_table();
         let tx = Transaction::new(&table);
         let action = tx.overwrite().add_data_files(vec![]);
-        assert!(Arc::new(action).commit(&table).await.is_err());
+        assert!(commit_once(&action, &table).await.is_err());
     }
 
     #[tokio::test]
@@ -395,7 +464,7 @@ mod tests {
             .overwrite()
             .set_snapshot_properties(snapshot_properties)
             .add_data_files(vec![data_file]);
-        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let mut action_commit = commit_once(&action, &table).await.unwrap();
         let updates = action_commit.take_updates();
 
         let new_snapshot = if let TableUpdate::AddSnapshot { snapshot } = &updates[0] {
@@ -430,7 +499,7 @@ mod tests {
             .unwrap();
 
         let action = tx.overwrite().add_data_files(vec![data_file]);
-        assert!(Arc::new(action).commit(&table).await.is_err());
+        assert!(commit_once(&action, &table).await.is_err());
     }
 
     #[tokio::test]
@@ -444,7 +513,7 @@ mod tests {
         );
 
         let action = tx.overwrite().add_data_files(vec![data_file.clone()]);
-        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let mut action_commit = commit_once(&action, &table).await.unwrap();
         let updates = action_commit.take_updates();
         let requirements = action_commit.take_requirements();
 
@@ -527,7 +596,7 @@ mod tests {
                 r#ref: MAIN_BRANCH.to_string(),
                 snapshot_id: Some(overridden_base),
             }]);
-        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let mut action_commit = commit_once(&action, &table).await.unwrap();
         let mut requirements = action_commit.take_requirements();
         requirements.extend(action_commit.take_unchecked_requirements());
 
@@ -568,7 +637,7 @@ mod tests {
             .assert_requirements(vec![TableRequirement::CurrentSchemaIdMatch {
                 current_schema_id: table.metadata().current_schema_id(),
             }]);
-        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let mut action_commit = commit_once(&action, &table).await.unwrap();
         let mut requirements = action_commit.take_requirements();
         requirements.extend(action_commit.take_unchecked_requirements());
 
@@ -608,7 +677,7 @@ mod tests {
             .assert_requirements(vec![TableRequirement::LastAssignedFieldIdMatch {
                 last_assigned_field_id: table.metadata().last_column_id(),
             }]);
-        let mut action_commit = Arc::new(action).commit(&table).await.unwrap();
+        let mut action_commit = commit_once(&action, &table).await.unwrap();
         let mut requirements = action_commit.take_requirements();
         requirements.extend(action_commit.take_unchecked_requirements());
 
@@ -624,6 +693,53 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, TableRequirement::LastAssignedFieldIdMatch { .. }))
         );
+    }
+
+    /// A pinned base must reach the catalog even when an earlier action in the same
+    /// transaction derives a `RefSnapshotIdMatch` for `main` from the current table: the
+    /// transaction keeps only one requirement per value, and the pinned one must be it.
+    #[tokio::test]
+    async fn test_assert_requirements_takes_precedence_over_earlier_action() {
+        use crate::memory::tests::new_memory_catalog;
+        use crate::transaction::ApplyTransactionAction;
+        use crate::transaction::tests::make_v3_minimal_table_in_catalog;
+        use crate::{Catalog, ErrorKind};
+
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let spec_id = table.metadata().default_partition_spec_id();
+
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![test_data_file("test/base.parquet", spec_id)])
+            .apply(tx)
+            .unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+        let current = table.metadata().current_snapshot_id().unwrap();
+
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![test_data_file("test/appended.parquet", spec_id)])
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .overwrite()
+            .add_data_files(vec![test_data_file("test/pinned.parquet", spec_id)])
+            .assert_requirements(vec![TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: Some(current + 1),
+            }])
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.commit(&catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts, "{err}");
+
+        // Nothing was committed: the table is still at the base snapshot.
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(reloaded.metadata().current_snapshot_id(), Some(current));
     }
 
     #[tokio::test]
@@ -920,10 +1036,10 @@ mod tests {
         let table = tx.commit(&catalog).await.unwrap();
 
         // Second overwrite: delete B. This forces the *same* manifest (which already
-        // holds A as a Deleted tombstone) to be rewritten again. Before the fix, A's
-        // entry would fall into rewrite_manifest's `else` branch and go through
-        // add_existing_entry, which unconditionally resets status to Existing --
-        // resurrecting A as live data.
+        // holds A as a Deleted tombstone) to be rewritten again. A rewrite must never
+        // turn A's tombstone into a live entry (add_existing_entry resets the status to
+        // Existing). The rewrite drops it instead, as Java's manifest filter does: the
+        // second snapshot's own manifest still records A's deletion.
         let tx = Transaction::new(&table);
         let action = tx.overwrite().delete_data_files(vec![file_b.clone()]);
         let tx = action.apply(tx).unwrap();
@@ -941,16 +1057,25 @@ mod tests {
         }
 
         assert!(
-            all_entries.iter().any(
-                |(status, path)| *status == ManifestStatus::Deleted && path == "test/a.parquet"
+            !all_entries.iter().any(
+                |(status, path)| *status != ManifestStatus::Deleted && path == "test/a.parquet"
             ),
-            "File A must still be Deleted after the second overwrite, not resurrected: {all_entries:?}",
+            "File A must not be resurrected by the second overwrite: {all_entries:?}",
         );
         assert!(
             all_entries.iter().any(
                 |(status, path)| *status == ManifestStatus::Deleted && path == "test/b.parquet"
             ),
             "File B must be Deleted after being targeted by the second overwrite: {all_entries:?}",
+        );
+        // The summary counts only what this commit removed: B, not A again.
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("deleted-data-files")
+                .map(String::as_str),
+            Some("1")
         );
     }
 }

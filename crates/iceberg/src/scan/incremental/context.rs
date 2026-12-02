@@ -179,6 +179,8 @@ impl IncrementalPlanContext {
                 unified_partition_type: self.unified_partition_type.clone(),
                 sort_orders: self.sort_orders.clone(),
                 filter_fn: filter_fn.clone(),
+                column_stats_columns: None,
+                include_deleted_entries: true,
             };
 
             mfcs.push(Ok(mfc));

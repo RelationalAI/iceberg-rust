@@ -100,7 +100,7 @@ impl State {
             .load_credentials(&self.table_ident, &self.location)
             .await?;
         let mut props = self.base_props.clone();
-        props.extend(new_creds.config);
+        props.extend(new_creds.config().clone());
         let new_backend = self.factory.build(&StorageConfig::from_props(props))?;
 
         let mut guard = self.current.write().expect("current lock poisoned");
@@ -662,10 +662,10 @@ mod tests {
             _location: &str,
         ) -> Result<StorageCredential> {
             let n = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(StorageCredential {
-                prefix: String::new(),
-                config: HashMap::from([("version".to_string(), n.to_string())]),
-            })
+            StorageCredential::new(
+                "memory://",
+                HashMap::from([("version".to_string(), n.to_string())]),
+            )
         }
     }
 
@@ -839,10 +839,10 @@ mod tests {
                 location: &str,
             ) -> Result<StorageCredential> {
                 *self.captured.lock().unwrap() = Some((table_ident.clone(), location.to_string()));
-                Ok(StorageCredential {
-                    prefix: String::new(),
-                    config: HashMap::from([("version".to_string(), "1".to_string())]),
-                })
+                StorageCredential::new(
+                    "memory://",
+                    HashMap::from([("version".to_string(), "1".to_string())]),
+                )
             }
         }
 

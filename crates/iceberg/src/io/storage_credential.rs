@@ -15,22 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 
 use crate::Result;
 use crate::catalog::TableIdent;
-
-/// Storage credentials for accessing cloud storage.
-///
-/// Contains configuration properties like access keys, tokens, etc.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StorageCredential {
-    /// Prefix for which these credentials are valid
-    pub prefix: String,
-    /// Configuration properties for the storage credentials
-    pub config: HashMap<String, String>,
-}
+use crate::io::StorageCredential;
 
 /// Newtype wrapper for the metadata location string, used as an extension so a
 /// credential-refreshing `StorageFactory` implementation can pass it to `load_credentials`.
@@ -65,10 +54,7 @@ pub struct MetadataLocation(pub String);
 ///         config.insert("access_key_id".to_string(), "fresh-key".to_string());
 ///         config.insert("secret_access_key".to_string(), "fresh-secret".to_string());
 ///
-///         Ok(StorageCredential {
-///             prefix: "s3://my-bucket/".to_string(),
-///             config,
-///         })
+///         StorageCredential::new("s3://my-bucket/", config)
 ///     }
 /// }
 ///
