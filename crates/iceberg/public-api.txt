@@ -320,7 +320,6 @@ pub trait iceberg::cow_rewrite::CowBatchRewriter: core::marker::Send + core::mar
 pub fn iceberg::cow_rewrite::CowBatchRewriter::rewrite_batch(&self, batch: arrow_array::record_batch::RecordBatch) -> iceberg::Result<iceberg::cow_rewrite::CowBatchRewrite>
 pub mod iceberg::delete_vector
 pub struct iceberg::delete_vector::DeleteVector
-pub iceberg::delete_vector::DeleteVector::inner: roaring::treemap::RoaringTreemap
 impl iceberg::delete_vector::DeleteVector
 pub fn iceberg::delete_vector::DeleteVector::deserialize(blob: &[u8]) -> iceberg::Result<Self>
 pub fn iceberg::delete_vector::DeleteVector::insert(&mut self, pos: u64) -> bool

@@ -226,7 +226,7 @@ fn process_incremental_delete_task(
         Arc::clone(crate::metadata_columns::pos_field_arrow()),
     ]));
 
-    let treemap = delete_vector.inner;
+    let treemap = delete_vector.into_treemap();
 
     let stream = futures::stream::iter(treemap)
         .chunks(batch_size)

@@ -40,10 +40,10 @@ const DV_MIN_BLOB_BYTES: usize = DV_LENGTH_PREFIX_BYTES + DV_MAGIC_BYTES + DV_CR
 
 /// The deleted row positions of one data file: a set of 64-bit positions,
 /// kept as a [`RoaringTreemap`].
+// `Clone` for the incremental scan, whose task types are `Clone`.
 #[derive(Debug, Default, Clone)]
 pub struct DeleteVector {
-    /// The deleted row positions. Public so incremental scans can emit them directly.
-    pub inner: RoaringTreemap,
+    inner: RoaringTreemap,
 }
 
 impl DeleteVector {
@@ -52,6 +52,11 @@ impl DeleteVector {
         DeleteVector {
             inner: roaring_treemap,
         }
+    }
+
+    /// Consumes the vector into its positions, e.g. for a stream that emits them.
+    pub(crate) fn into_treemap(self) -> RoaringTreemap {
+        self.inner
     }
 
     /// Iterates the deleted positions in ascending order.
