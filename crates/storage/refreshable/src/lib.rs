@@ -196,7 +196,7 @@ impl FileRead for RefreshableReader {
 ///
 /// `reader`/`writer` are handled specially, since both return a long-lived object
 /// rather than a single result:
-/// - `reader()`'s returned [`FileRead`] is wrapped ([`RefreshableReader`]) so every
+/// - `reader()`'s returned [`FileRead`] is wrapped (`RefreshableReader`) so every
 ///   subsequent `.read()` call gets this same retry-once treatment, not just the call
 ///   that constructed it — this crate's predecessor gave every read this protection
 ///   for a reader's whole lifetime (via an opendal-level accessor wrapper), and a
