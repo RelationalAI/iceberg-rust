@@ -134,13 +134,15 @@ impl Transaction {
 
         existing_updates.extend(updates);
         Self::merge_requirements(existing_requirements, requirements);
-        Self::merge_requirements(pinned_requirements, unchecked_requirements);
+        // Every pinned requirement is sent: two pins on the same value that disagree must
+        // fail the commit, not be resolved by keeping one of them.
+        pinned_requirements.extend(unchecked_requirements);
 
         Ok(updated_table)
     }
 
     /// The requirements to send with the commit: every pinned requirement, then each derived
-    /// one whose value no pinned requirement already asserts.
+    /// one whose value neither a pinned nor an earlier derived requirement already asserts.
     ///
     /// A pinned requirement (e.g. `OverwriteAction::assert_requirements`) states what the
     /// caller requires of the catalog's table, which may differ from the base this commit

@@ -48,6 +48,7 @@ pub struct OverwriteAction {
     snapshot_properties: HashMap<String, String>,
     extra_requirements: Vec<TableRequirement>,
     added_data_files: Vec<DataFile>,
+    added_paths: HashSet<String>,
     deleted_data_files: Vec<DataFile>,
 }
 
@@ -60,6 +61,7 @@ impl OverwriteAction {
             snapshot_properties: HashMap::default(),
             extra_requirements: vec![],
             added_data_files: vec![],
+            added_paths: HashSet::new(),
             deleted_data_files: vec![],
         }
     }
@@ -70,9 +72,14 @@ impl OverwriteAction {
         self
     }
 
-    /// Add data files to the snapshot.
+    /// Add data files to the snapshot. A file whose path was already added is ignored, as in
+    /// `FastAppendAction::add_data_files`.
     pub fn add_data_files(mut self, data_files: impl IntoIterator<Item = DataFile>) -> Self {
-        self.added_data_files.extend(data_files);
+        for data_file in data_files {
+            if self.added_paths.insert(data_file.file_path.clone()) {
+                self.added_data_files.push(data_file);
+            }
+        }
         self
     }
 
@@ -145,6 +152,7 @@ impl OverwriteAction {
         if let Some(data_file) = self
             .added_data_files
             .iter()
+            .chain(&self.deleted_data_files)
             .find(|f| f.content_type() != DataContentType::Data)
         {
             return Err(invalid_data!(
@@ -742,6 +750,102 @@ mod tests {
         assert_eq!(reloaded.metadata().current_snapshot_id(), Some(current));
     }
 
+    /// Two pins on the same value that disagree reach the catalog together, so the commit
+    /// fails instead of silently keeping one of them.
+    #[tokio::test]
+    async fn test_conflicting_pins_are_all_sent() {
+        use crate::memory::tests::new_memory_catalog;
+        use crate::transaction::ApplyTransactionAction;
+        use crate::transaction::tests::make_v3_minimal_table_in_catalog;
+        use crate::{Catalog, ErrorKind};
+
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let spec_id = table.metadata().default_partition_spec_id();
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![test_data_file("test/base.parquet", spec_id)])
+            .apply(tx)
+            .unwrap();
+        let table = tx.commit(&catalog).await.unwrap();
+        let current = table.metadata().current_snapshot_id().unwrap();
+        let pin = |snapshot_id| TableRequirement::RefSnapshotIdMatch {
+            r#ref: MAIN_BRANCH.to_string(),
+            snapshot_id: Some(snapshot_id),
+        };
+
+        // The first pin holds and the second does not.
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .overwrite()
+            .add_data_files(vec![test_data_file("test/one.parquet", spec_id)])
+            .assert_requirements(vec![pin(current)])
+            .apply(tx)
+            .unwrap();
+        let tx = tx
+            .overwrite()
+            .add_data_files(vec![test_data_file("test/two.parquet", spec_id)])
+            .assert_requirements(vec![pin(current + 1)])
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.commit(&catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts, "{err}");
+        let reloaded = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(reloaded.metadata().current_snapshot_id(), Some(current));
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_rejects_deleting_a_delete_file() {
+        let table = make_v2_minimal_table();
+        let delete_file = DataFileBuilder::default()
+            .content(DataContentType::PositionDeletes)
+            .file_path("test/deletes.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let action = Transaction::new(&table)
+            .overwrite()
+            .add_data_files(vec![test_data_file(
+                "test/new.parquet",
+                table.metadata().default_partition_spec_id(),
+            )])
+            .delete_data_files(vec![delete_file]);
+        assert!(commit_once(&action, &table).await.is_err());
+    }
+
+    /// A file added twice is added once, as with `FastAppendAction`.
+    #[tokio::test]
+    async fn test_overwrite_dedupes_added_files() {
+        let table = make_v2_minimal_table();
+        let data_file = test_data_file(
+            "test/twice.parquet",
+            table.metadata().default_partition_spec_id(),
+        );
+        let action = Transaction::new(&table)
+            .overwrite()
+            .add_data_files(vec![data_file.clone()])
+            .add_data_files(vec![data_file]);
+        let mut action_commit = commit_once(&action, &table).await.unwrap();
+        let updates = action_commit.take_updates();
+        let TableUpdate::AddSnapshot { snapshot } = &updates[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-data-files")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
     #[tokio::test]
     async fn test_overwrite_with_deleted_files() {
         use crate::memory::tests::new_memory_catalog;
@@ -1039,7 +1143,7 @@ mod tests {
         // holds A as a Deleted tombstone) to be rewritten again. A rewrite must never
         // turn A's tombstone into a live entry (add_existing_entry resets the status to
         // Existing). The rewrite drops it instead, as Java's manifest filter does: the
-        // second snapshot's own manifest still records A's deletion.
+        // first overwrite's own manifest still records A's deletion.
         let tx = Transaction::new(&table);
         let action = tx.overwrite().delete_data_files(vec![file_b.clone()]);
         let tx = action.apply(tx).unwrap();
