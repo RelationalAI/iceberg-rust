@@ -179,12 +179,14 @@
 <a href=#179 id=179 data-nosnippet>179</a>                unified_partition_type: <span class="self">self</span>.unified_partition_type.clone(),
 <a href=#180 id=180 data-nosnippet>180</a>                sort_orders: <span class="self">self</span>.sort_orders.clone(),
 <a href=#181 id=181 data-nosnippet>181</a>                filter_fn: filter_fn.clone(),
-<a href=#182 id=182 data-nosnippet>182</a>            };
-<a href=#183 id=183 data-nosnippet>183</a>
-<a href=#184 id=184 data-nosnippet>184</a>            mfcs.push(<span class="prelude-val">Ok</span>(mfc));
-<a href=#185 id=185 data-nosnippet>185</a>        }
-<a href=#186 id=186 data-nosnippet>186</a>
-<a href=#187 id=187 data-nosnippet>187</a>        <span class="prelude-val">Ok</span>(Box::new(mfcs.into_iter()))
-<a href=#188 id=188 data-nosnippet>188</a>    }
-<a href=#189 id=189 data-nosnippet>189</a>}
+<a href=#182 id=182 data-nosnippet>182</a>                column_stats_columns: <span class="prelude-val">None</span>,
+<a href=#183 id=183 data-nosnippet>183</a>                include_deleted_entries: <span class="bool-val">true</span>,
+<a href=#184 id=184 data-nosnippet>184</a>            };
+<a href=#185 id=185 data-nosnippet>185</a>
+<a href=#186 id=186 data-nosnippet>186</a>            mfcs.push(<span class="prelude-val">Ok</span>(mfc));
+<a href=#187 id=187 data-nosnippet>187</a>        }
+<a href=#188 id=188 data-nosnippet>188</a>
+<a href=#189 id=189 data-nosnippet>189</a>        <span class="prelude-val">Ok</span>(Box::new(mfcs.into_iter()))
+<a href=#190 id=190 data-nosnippet>190</a>    }
+<a href=#191 id=191 data-nosnippet>191</a>}
 </code></pre></div></section></main></body></html>

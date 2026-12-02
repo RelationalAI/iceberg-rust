@@ -126,7 +126,7 @@
 <a href=#126 id=126 data-nosnippet>126</a>            }
 <a href=#127 id=127 data-nosnippet>127</a>
 <a href=#128 id=128 data-nosnippet>128</a>            <span class="kw">let </span>reader = ParquetMetaDataReader::new()
-<a href=#129 id=129 data-nosnippet>129</a>                .with_prefetch_hint(<span class="self">self</span>.parquet_read_options.metadata_size_hint())
+<a href=#129 id=129 data-nosnippet>129</a>                .with_prefetch_hint(<span class="prelude-val">Some</span>(<span class="self">self</span>.parquet_read_options.metadata_size_hint()))
 <a href=#130 id=130 data-nosnippet>130</a>                <span class="comment">// Set the page policy first because it updates both column and offset policies.
 <a href=#131 id=131 data-nosnippet>131</a>                </span>.with_page_index_policy(page_index_policy(
 <a href=#132 id=132 data-nosnippet>132</a>                    <span class="self">self</span>.parquet_read_options.preload_page_index(),

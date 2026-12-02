@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"mod":["incremental"],"struct":["FileScanTask","FileScanTaskDeleteFile","TableScan","TableScanBuilder"],"type":["ArrowRecordBatchStream","FileScanTaskStream"]};
+window.SIDEBAR_ITEMS = {"mod":["incremental"],"struct":["FileScanTask","FileScanTaskColumnStats","FileScanTaskDeleteFile","TableScan","TableScanBuilder"],"type":["ArrowRecordBatchStream","FileScanTaskStream"]};
