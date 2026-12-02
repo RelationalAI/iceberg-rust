@@ -5097,9 +5097,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(table.file_io().config().storage_credentials(), [
-            credential.clone()
-        ]);
+        assert_eq!(
+            table.file_io().config().storage_credentials(),
+            std::slice::from_ref(&credential)
+        );
         // The best-matching credential is also merged into the props, which a
         // credential-refreshing storage factory rebuilds its storage from.
         assert_eq!(
