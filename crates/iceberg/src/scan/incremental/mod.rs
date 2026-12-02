@@ -24,7 +24,8 @@ use std::sync::Arc;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 use crate::arrow::delete_filter::{DeleteFilter, is_equality_delete};
 use crate::arrow::{
-    ArrowReaderBuilder, CombinedIncrementalScanResult, StreamsInto, UnzippedIncrementalScanResult,
+    ArrowReader, ArrowReaderBuilder, ArrowReaderOptions, CombinedIncrementalScanResult,
+    StreamsInto, UnzippedIncrementalScanResult,
 };
 use crate::delete_file_index::DeleteFileIndex;
 use crate::io::FileIO;
@@ -36,10 +37,10 @@ use crate::metadata_columns::{
 use crate::partitioning::compute_unified_partition_type;
 use crate::scan::DeleteFileContext;
 use crate::scan::cache::ExpressionEvaluatorCache;
-use crate::scan::context::ManifestEntryContext;
+use crate::scan::context::{ManifestEntryContext, partition_types_differ};
 use crate::spec::{
-    DataContentType, ManifestEntryRef, ManifestStatus, Snapshot, SnapshotRef, SortOrderRef,
-    TableMetadataRef,
+    DataContentType, ManifestEntryRef, ManifestStatus, SchemaRef, Snapshot, SnapshotRef,
+    SortOrderRef, TableMetadataRef,
 };
 use crate::table::Table;
 use crate::util::available_parallelism;
@@ -586,6 +587,7 @@ impl IncrementalTableScan {
             Some(Self::spawn_manifest_entry_collection(
                 self.plan_context.from_snapshot.clone(),
                 self.plan_context.table_metadata.clone(),
+                self.plan_context.to_snapshot_schema.clone(),
                 self.plan_context.object_cache.clone(),
                 concurrency_limit_manifest_files,
                 rt.clone(),
@@ -796,8 +798,14 @@ impl IncrementalTableScan {
                             data_file_format: entry.file_format(),
                             schema: self.plan_context.to_snapshot_schema.clone(),
                             project_field_ids: self.plan_context.field_ids.as_ref().clone(),
-                            partition: None,
-                            partition_spec: None,
+                            // The file's partition constants let the delete predicate's
+                            // residual resolve identity-partition columns the file lacks.
+                            partition: Some(entry.data_file().partition().clone()),
+                            partition_spec: self
+                                .plan_context
+                                .table_metadata
+                                .partition_spec_by_id(entry.data_file().partition_spec_id)
+                                .cloned(),
                             case_sensitive: self.plan_context.case_sensitive,
                             unified_partition_type: self
                                 .plan_context
@@ -820,20 +828,26 @@ impl IncrementalTableScan {
         Ok((append_stream, delete_stream))
     }
 
+    /// The reader for this scan's files. Unlike [`crate::scan::TableScan::to_arrow`], an
+    /// incremental scan keeps carrying its reader settings itself.
+    fn arrow_reader(&self) -> ArrowReader {
+        let options = ArrowReaderOptions::builder()
+            .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
+            .with_row_group_filtering_enabled(true)
+            .with_row_selection_enabled(true)
+            .with_bloom_filter_enabled(self.bloom_filter_enabled);
+        let options = match self.batch_size {
+            Some(batch_size) => options.with_batch_size(batch_size).build(),
+            None => options.build(),
+        };
+        ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
+            .with_options(options)
+            .build()
+    }
+
     /// Returns a [`CombinedIncrementalScanResult`] for this incremental table scan.
     pub async fn to_arrow(&self) -> Result<CombinedIncrementalScanResult> {
-        let mut arrow_reader_builder =
-            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
-                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
-                .with_row_group_filtering_enabled(true)
-                .with_row_selection_enabled(true)
-                .with_bloom_filter_enabled(self.bloom_filter_enabled);
-
-        if let Some(batch_size) = self.batch_size {
-            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
-        }
-
-        let arrow_reader = arrow_reader_builder.build();
+        let arrow_reader = self.arrow_reader();
         let file_scan_task_stream = self.plan_files().await?;
         file_scan_task_stream.stream(arrow_reader)
     }
@@ -842,27 +856,21 @@ impl IncrementalTableScan {
     /// This result contains separate streams for appended and deleted record batches,
     /// together with scan metrics.
     pub async fn to_unzipped_arrow(&self) -> Result<UnzippedIncrementalScanResult> {
-        let mut arrow_reader_builder =
-            ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
-                .with_data_file_concurrency_limit(self.concurrency_limit_data_files)
-                .with_row_group_filtering_enabled(true)
-                .with_row_selection_enabled(true)
-                .with_bloom_filter_enabled(self.bloom_filter_enabled);
-
-        if let Some(batch_size) = self.batch_size {
-            arrow_reader_builder = arrow_reader_builder.with_batch_size(batch_size);
-        }
-
-        let arrow_reader = arrow_reader_builder.build();
+        let arrow_reader = self.arrow_reader();
         let file_scan_task_stream = self.plan_files().await?;
         file_scan_task_stream.stream(arrow_reader)
     }
 
     /// Spawns a concurrent task to stream all manifest entries for a given snapshot.
     /// Returns `(entry_rx, error_rx)`: a channel of manifest entries and a oneshot for any error.
+    ///
+    /// Partition values written under an older schema are widened to the scan schema's
+    /// partition types, as `ManifestFileContext` does for the scanned manifests, so that they
+    /// match the (widened) delete-file partitions in the `DeleteFileIndex`.
     fn spawn_manifest_entry_collection(
         snapshot: SnapshotRef,
         table_metadata: TableMetadataRef,
+        scan_schema: SchemaRef,
         object_cache: Arc<ObjectCache>,
         concurrency_limit: usize,
         runtime: Runtime,
@@ -890,10 +898,34 @@ impl IncrementalTableScan {
                         .try_for_each_concurrent(concurrency_limit, |manifest_file| {
                             let cache = object_cache.clone();
                             let tx = entry_tx.clone();
+                            let table_metadata = table_metadata.clone();
+                            let scan_schema = scan_schema.clone();
                             async move {
                                 let manifest = cache.get_manifest(manifest_file).await?;
+                                let promotion_target = match table_metadata
+                                    .partition_spec_by_id(manifest_file.partition_spec_id)
+                                {
+                                    Some(spec) => {
+                                        let current = spec.partition_type(&scan_schema)?;
+                                        let written =
+                                            spec.partition_type(manifest.metadata().schema())?;
+                                        partition_types_differ(&current, &written)
+                                            .then_some((current, written))
+                                    }
+                                    None => None,
+                                };
                                 for entry in manifest.entries() {
-                                    let _ = tx.clone().send(entry.clone()).await;
+                                    let entry = match promotion_target.as_ref() {
+                                        Some((current, written)) => {
+                                            let mut promoted = entry.as_ref().clone();
+                                            promoted.data_file.partition = promoted
+                                                .data_file
+                                                .promoted_partition(current, written)?;
+                                            Arc::new(promoted)
+                                        }
+                                        None => entry.clone(),
+                                    };
+                                    let _ = tx.clone().send(entry).await;
                                 }
                                 Ok(())
                             }

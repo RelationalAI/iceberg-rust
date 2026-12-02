@@ -126,7 +126,7 @@ impl AsyncFileReader for ArrowFileReader {
             }
 
             let reader = ParquetMetaDataReader::new()
-                .with_prefetch_hint(self.parquet_read_options.metadata_size_hint())
+                .with_prefetch_hint(Some(self.parquet_read_options.metadata_size_hint()))
                 // Set the page policy first because it updates both column and offset policies.
                 .with_page_index_policy(page_index_policy(
                     self.parquet_read_options.preload_page_index(),

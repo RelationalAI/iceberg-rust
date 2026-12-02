@@ -26,7 +26,8 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ParquetRecordBatchStreamBuilder};
 
 use crate::arrow::reader::{
-    PRUNABLE_METADATA_FIELDS, ParquetReadOptions, process_record_batch_stream,
+    PRUNABLE_METADATA_FIELDS, ParquetReadOptions, coordinated_record_batch_stream,
+    process_record_batch_stream,
 };
 use crate::arrow::scan_metrics::ScanMetrics;
 use crate::arrow::{ArrowReader, StreamsInto};
@@ -34,6 +35,7 @@ use crate::delete_vector::DeleteVector;
 use crate::expr::Bind;
 use crate::io::FileIO;
 use crate::metadata_columns::{RESERVED_FIELD_ID_POS, RESERVED_FIELD_ID_ROW_ID, row_pos_field};
+use crate::runtime::Runtime;
 use crate::scan::ArrowRecordBatchStream;
 use crate::scan::incremental::{
     AppendedFileScanTask, DeleteScanTask, EqualityDeleteScanTask, IncrementalFileScanTaskStreams,
@@ -81,12 +83,18 @@ async fn process_incremental_append_task(
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
     bloom_filter_enabled: bool,
+    runtime: Runtime,
 ) -> Result<ArrowRecordBatchStream> {
     let AppendedFileScanTask {
         base,
         positional_deletes,
         equality_delete_predicate,
     } = task;
+
+    // A known-empty data file contributes no rows, regardless of predicates or deletes.
+    if base.record_count == Some(0) {
+        return Ok(Box::pin(futures::stream::empty()));
+    }
 
     let equality_delete_bound = equality_delete_predicate
         .map(|p| p.bind(base.schema.clone(), base.case_sensitive))
@@ -101,16 +109,15 @@ async fn process_incremental_append_task(
     let need_row_number = project_row_id && base.first_row_id.is_some();
 
     // See the equivalent comment in `FileScanTaskReader::process` (pipeline.rs): a
-    // projection consisting only of prunable metadata fields needs the RowNumber virtual
-    // column so the row count survives a metadata-only-projection mask downgrade.
-    let metadata_only_projection = !base.project_field_ids.is_empty()
-        && base
-            .project_field_ids
-            .iter()
-            .all(|id| PRUNABLE_METADATA_FIELDS.contains(id));
+    // projection with no data columns (only prunable metadata fields, or none at all)
+    // needs the RowNumber virtual column so the row count survives the mask downgrade.
+    let no_data_columns_projected = base
+        .project_field_ids
+        .iter()
+        .all(|id| PRUNABLE_METADATA_FIELDS.contains(id));
 
     let mut virtual_columns = ArrowReader::build_virtual_columns(&base.project_field_ids);
-    if (need_row_number || metadata_only_projection) && !project_pos {
+    if (need_row_number || no_data_columns_projected) && !project_pos {
         virtual_columns.push(Arc::clone(row_pos_field()));
     }
 
@@ -152,6 +159,8 @@ async fn process_incremental_append_task(
         base.start,
         base.length,
         &base.schema,
+        base.partition_spec.as_deref(),
+        base.partition.as_ref(),
         equality_delete_bound.as_ref(),
         positional_deletes.as_deref(),
         true, // row_group_filtering_enabled
@@ -159,6 +168,7 @@ async fn process_incremental_append_task(
         bloom_filter_enabled,
         false, // use_predicate_projection: projection applied separately via build_projected_record_batch_stream
         has_missing_field_ids,
+        &runtime,
     )
     .await?;
 
@@ -216,7 +226,7 @@ fn process_incremental_delete_task(
         Arc::clone(crate::metadata_columns::pos_field_arrow()),
     ]));
 
-    let treemap = delete_vector.inner;
+    let treemap = delete_vector.into_treemap();
 
     let stream = futures::stream::iter(treemap)
         .chunks(batch_size)
@@ -255,7 +265,13 @@ async fn process_equality_delete_task(
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
     bloom_filter_enabled: bool,
+    runtime: Runtime,
 ) -> Result<ArrowRecordBatchStream> {
+    // A known-empty data file has no rows to delete.
+    if task.base.record_count == Some(0) {
+        return Ok(Box::pin(futures::stream::empty()));
+    }
+
     let file_path = task.data_file_path().to_string();
 
     // Create output schema with file_path column first, then pos (Int64)
@@ -306,6 +322,8 @@ async fn process_equality_delete_task(
         task.base.start,
         task.base.length,
         &task.base.schema,
+        task.base.partition_spec.as_deref(),
+        task.base.partition.as_ref(),
         Some(&bound_predicate),
         None,  // no positional deletes for equality delete tasks
         true,  // row_group_filtering_enabled
@@ -313,6 +331,7 @@ async fn process_equality_delete_task(
         bloom_filter_enabled,
         true, // use_predicate_projection: project to predicate columns only
         has_missing_field_ids,
+        &runtime,
     )
     .await?;
 
@@ -402,14 +421,17 @@ impl StreamsInto<ArrowReader, UnzippedIncrementalScanResult> for IncrementalFile
     /// Returns an [`UnzippedIncrementalScanResult`] containing separate streams of appended and
     /// deleted record batches together with scan metrics.
     fn stream(self, reader: ArrowReader) -> Result<UnzippedIncrementalScanResult> {
-        let (appends_tx, appends_rx) =
-            channel::<Result<RecordBatch>>(reader.concurrency_limit_data_files);
-        let (deletes_tx, deletes_rx) =
-            channel::<Result<RecordBatch>>(reader.concurrency_limit_data_files);
+        let concurrency_limit_data_files = reader
+            .options
+            .data_file_concurrency_limit()
+            .expect("reader construction sets concurrency")
+            .max(1);
+        let (appends_tx, appends_rx) = channel::<Result<RecordBatch>>(concurrency_limit_data_files);
+        let (deletes_tx, deletes_rx) = channel::<Result<RecordBatch>>(concurrency_limit_data_files);
 
-        let batch_size = reader.batch_size;
-        let parquet_read_options = reader.parquet_read_options;
-        let bloom_filter_enabled = reader.bloom_filter_enabled;
+        let batch_size = reader.options.batch_size();
+        let parquet_read_options = reader.options.parquet_options().clone();
+        let bloom_filter_enabled = reader.options.bloom_filter_enabled();
         let scan_metrics = ScanMetrics::new();
         let runtime = reader.runtime.clone();
 
@@ -417,140 +439,140 @@ impl StreamsInto<ArrowReader, UnzippedIncrementalScanResult> for IncrementalFile
 
         // Process append tasks
         let file_io_append = reader.file_io.clone();
+        let parquet_read_options_append = parquet_read_options.clone();
         let scan_metrics_append = scan_metrics.clone();
-        let outer_runtime = runtime.clone();
         let rt = runtime.clone();
-        outer_runtime.io().spawn(async move {
-            let _ = append_stream
-                .try_for_each_concurrent(reader.concurrency_limit_data_files, |append_task| {
-                    let file_io = file_io_append.clone();
-                    let appends_tx = appends_tx.clone();
-                    let scan_metrics = scan_metrics_append.clone();
-                    let rt = rt.clone();
-                    async move {
-                        // Inner spawn: each file's IO runs on its own tokio task for true
-                        // parallelism. Awaiting it keeps the concurrency slot occupied until
-                        // the file is fully read, matching the full-scan reader pattern.
-                        let _ = rt
-                            .cpu()
-                            .spawn(async move {
-                                let should_load_page_index =
-                                    append_task.equality_delete_predicate.is_some()
-                                        || append_task.positional_deletes.is_some();
-                                let mut append_read_options = parquet_read_options;
-                                append_read_options.preload_page_index = should_load_page_index;
-                                let record_batch_stream = process_incremental_append_task(
-                                    append_task,
-                                    batch_size,
-                                    file_io,
-                                    append_read_options,
-                                    scan_metrics,
-                                    bloom_filter_enabled,
-                                )
-                                .await;
-
-                                process_record_batch_stream(
-                                    record_batch_stream,
-                                    appends_tx,
-                                    "failed to read appended record batch",
-                                )
-                                .await;
-                            })
+        let append_coordination = append_stream.try_for_each_concurrent(
+            concurrency_limit_data_files,
+            move |append_task| {
+                let file_io = file_io_append.clone();
+                let appends_tx = appends_tx.clone();
+                let scan_metrics = scan_metrics_append.clone();
+                let parquet_read_options = parquet_read_options_append.clone();
+                let rt = rt.clone();
+                let task_runtime = rt.clone();
+                async move {
+                    // Each file's IO and decoding run on their own task, for parallelism
+                    // across files; awaiting it keeps the concurrency slot occupied until
+                    // the file is fully read. The task aborts on drop, and one that fails
+                    // (e.g. panics) fails the scan.
+                    rt.cpu()
+                        .spawn(async move {
+                            let should_load_page_index =
+                                append_task.equality_delete_predicate.is_some()
+                                    || append_task.positional_deletes.is_some();
+                            let append_read_options = parquet_read_options
+                                .clone()
+                                .with_preload_page_index(should_load_page_index);
+                            let record_batch_stream = process_incremental_append_task(
+                                append_task,
+                                batch_size,
+                                file_io,
+                                append_read_options,
+                                scan_metrics,
+                                bloom_filter_enabled,
+                                task_runtime,
+                            )
                             .await;
 
-                        Ok(())
-                    }
-                })
-                .await;
-        });
+                            process_record_batch_stream(
+                                record_batch_stream,
+                                appends_tx,
+                                "failed to read appended record batch",
+                            )
+                            .await;
+                        })
+                        .abort_on_drop()
+                        .await
+                }
+            },
+        );
 
         // Process delete tasks
         let file_io_delete = reader.file_io.clone();
+        let parquet_read_options_delete = parquet_read_options.clone();
         let scan_metrics_delete = scan_metrics.clone();
-        let outer_runtime = runtime.clone();
         let rt = runtime.clone();
-        outer_runtime.io().spawn(async move {
-            let _ = delete_stream
-                .try_for_each_concurrent(reader.concurrency_limit_data_files, |delete_task| {
-                    let deletes_tx = deletes_tx.clone();
-                    let file_io = file_io_delete.clone();
-                    let scan_metrics = scan_metrics_delete.clone();
-                    let rt = rt.clone();
-                    async move {
-                        // Inner spawn: same pattern as full-scan reader — spawn for parallelism,
-                        // await to keep the concurrency slot occupied until the task completes.
-                        let _ = rt
-                            .cpu()
-                            .spawn(async move {
-                                match delete_task {
-                                    DeleteScanTask::DeletedFile(deleted_file_task) => {
-                                        let file_path =
-                                            deleted_file_task.data_file_path().to_string();
-                                        let total_records =
-                                            deleted_file_task.base.record_count.unwrap_or(0);
+        let delete_coordination = delete_stream.try_for_each_concurrent(
+            concurrency_limit_data_files,
+            move |delete_task| {
+                let deletes_tx = deletes_tx.clone();
+                let file_io = file_io_delete.clone();
+                let scan_metrics = scan_metrics_delete.clone();
+                let parquet_read_options = parquet_read_options_delete.clone();
+                let rt = rt.clone();
+                let task_runtime = rt.clone();
+                async move {
+                    // Same pattern as for appends.
+                    rt.cpu()
+                        .spawn(async move {
+                            match delete_task {
+                                DeleteScanTask::DeletedFile(deleted_file_task) => {
+                                    let file_path = deleted_file_task.data_file_path().to_string();
+                                    let total_records =
+                                        deleted_file_task.base.record_count.unwrap_or(0);
 
-                                        let record_batch_stream =
-                                            process_incremental_deleted_file_task(
-                                                file_path,
-                                                total_records,
-                                                batch_size,
-                                            );
+                                    let record_batch_stream = process_incremental_deleted_file_task(
+                                        file_path,
+                                        total_records,
+                                        batch_size,
+                                    );
 
-                                        process_record_batch_stream(
-                                            record_batch_stream,
-                                            deletes_tx,
-                                            "failed to read deleted file record batch",
-                                        )
-                                        .await;
-                                    }
-                                    DeleteScanTask::PositionalDeletes(file_path, delete_vector) => {
-                                        let record_batch_stream = process_incremental_delete_task(
-                                            file_path,
-                                            delete_vector,
-                                            batch_size,
-                                        );
-
-                                        process_record_batch_stream(
-                                            record_batch_stream,
-                                            deletes_tx,
-                                            "failed to read deleted record batch",
-                                        )
-                                        .await;
-                                    }
-                                    DeleteScanTask::EqualityDeletes(equality_delete_task) => {
-                                        // equality delete tasks always need the page index: we always have a predicate
-                                        let mut eq_read_options = parquet_read_options;
-                                        eq_read_options.preload_page_index = true;
-                                        let record_batch_stream = process_equality_delete_task(
-                                            equality_delete_task,
-                                            batch_size,
-                                            file_io.clone(),
-                                            eq_read_options,
-                                            scan_metrics,
-                                            bloom_filter_enabled,
-                                        )
-                                        .await;
-
-                                        process_record_batch_stream(
-                                            record_batch_stream,
-                                            deletes_tx,
-                                            "failed to read equality delete record batch",
-                                        )
-                                        .await;
-                                    }
+                                    process_record_batch_stream(
+                                        record_batch_stream,
+                                        deletes_tx,
+                                        "failed to read deleted file record batch",
+                                    )
+                                    .await;
                                 }
-                            })
-                            .await;
+                                DeleteScanTask::PositionalDeletes(file_path, delete_vector) => {
+                                    let record_batch_stream = process_incremental_delete_task(
+                                        file_path,
+                                        delete_vector,
+                                        batch_size,
+                                    );
 
-                        Ok(())
-                    }
-                })
-                .await;
-        });
+                                    process_record_batch_stream(
+                                        record_batch_stream,
+                                        deletes_tx,
+                                        "failed to read deleted record batch",
+                                    )
+                                    .await;
+                                }
+                                DeleteScanTask::EqualityDeletes(equality_delete_task) => {
+                                    // equality delete tasks always need the page index: we always have a predicate
+                                    let eq_read_options =
+                                        parquet_read_options.clone().with_preload_page_index(true);
+                                    let record_batch_stream = process_equality_delete_task(
+                                        equality_delete_task,
+                                        batch_size,
+                                        file_io.clone(),
+                                        eq_read_options,
+                                        scan_metrics,
+                                        bloom_filter_enabled,
+                                        task_runtime,
+                                    )
+                                    .await;
 
+                                    process_record_batch_stream(
+                                        record_batch_stream,
+                                        deletes_tx,
+                                        "failed to read equality delete record batch",
+                                    )
+                                    .await;
+                                }
+                            }
+                        })
+                        .abort_on_drop()
+                        .await
+                }
+            },
+        );
+
+        // Each stream drives its own coordination loop: dropping it stops reading files.
         Ok(UnzippedIncrementalScanResult {
-            appends: Box::pin(appends_rx) as ArrowRecordBatchStream,
-            deletes: Box::pin(deletes_rx) as ArrowRecordBatchStream,
+            appends: coordinated_record_batch_stream(appends_rx, append_coordination),
+            deletes: coordinated_record_batch_stream(deletes_rx, delete_coordination),
             metrics: scan_metrics,
         })
     }

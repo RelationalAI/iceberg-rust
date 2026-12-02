@@ -20,12 +20,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
-use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
+use iceberg::io::{
+    ADLS_SAS_TOKEN, FileIO, FileIOBuilder, GCS_TOKEN, S3_SESSION_TOKEN, StorageConfig,
+    StorageCredential, StorageFactory,
+};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
@@ -53,13 +58,18 @@ use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
     CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadCredentialsResponse,
     LoadTableResult, NamespaceResponse, RegisterTableRequest, RenameTableRequest,
-    StorageCredential,
 };
+
+/// The request header asking a catalog to vend storage credentials.
+const ACCESS_DELEGATION_HEADER: &str = "X-Iceberg-Access-Delegation";
 
 /// REST catalog URI
 pub const REST_CATALOG_PROP_URI: &str = "uri";
 /// REST catalog warehouse location
 pub const REST_CATALOG_PROP_WAREHOUSE: &str = "warehouse";
+/// Requested page size for namespace and table listings; see
+/// [`RestSessionCatalogBuilder::with_page_size`].
+pub const REST_CATALOG_PROP_PAGE_SIZE: &str = "rest-page-size";
 /// Disable header redaction in error logs and `Debug` output (defaults to
 /// false for security)
 pub const REST_CATALOG_PROP_DISABLE_HEADER_REDACTION: &str = "disable-header-redaction";
@@ -67,6 +77,32 @@ pub const REST_CATALOG_PROP_DISABLE_HEADER_REDACTION: &str = "disable-header-red
 /// if a `token`, `credential` or `oauth2-server-uri` is configured, `none`
 /// otherwise.
 pub const REST_CATALOG_PROP_AUTH_TYPE: &str = "rest.auth.type";
+/// Maximum number of loaded tables kept for freshness-aware loading (defaults
+/// to 100; 0 disables the cache). The cache is keyed by session id, so it only
+/// helps callers that reuse a [`SessionContext`], and a table changed through
+/// this catalog is invalidated only for the session that changed it. Loads that
+/// vend short-lived storage credentials are never cached.
+pub const REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES: &str = "rest-table-cache.max-entries";
+/// How long a loaded table stays cached for freshness-aware loading, in
+/// milliseconds (defaults to 5 minutes; must be positive and at most 1000 years).
+pub const REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS: &str =
+    "rest-table-cache.expire-after-write-ms";
+
+const TABLE_CACHE_MAX_ENTRIES_DEFAULT: u64 = 100;
+const TABLE_CACHE_EXPIRE_AFTER_WRITE_MS_DEFAULT: u64 = 5 * 60 * 1000;
+/// moka panics on a time-to-live beyond 1000 years.
+const TABLE_CACHE_EXPIRE_AFTER_WRITE_MAX: Duration = Duration::from_secs(1000 * 365 * 24 * 3600);
+
+/// Tables loaded with an `ETag`, keyed by session id and identifier. Loads that
+/// vend short-lived storage credentials are not cached, since a `304` cannot
+/// refresh them.
+type TableCache = moka::sync::Cache<(String, TableIdent), (String, Table)>;
+
+/// Whether a `loadTable` config key carries a short-lived storage credential.
+fn is_short_lived_credential(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == S3_SESSION_TOKEN || key == GCS_TOKEN || key.starts_with(ADLS_SAS_TOKEN)
+}
 
 const ICEBERG_REST_SPEC_VERSION: &str = "0.14.1";
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -117,6 +153,13 @@ impl CatalogBuilder for RestCatalogBuilder {
 }
 
 impl RestCatalogBuilder {
+    /// Sets the requested page size for namespace and table listings; see
+    /// [`RestSessionCatalogBuilder::with_page_size`].
+    pub fn with_page_size(mut self, page_size: NonZeroU32) -> Self {
+        self.inner = self.inner.with_page_size(page_size);
+        self
+    }
+
     /// Configures the catalog with a custom HTTP client.
     pub fn with_client(mut self, client: Client) -> Self {
         self.inner = self.inner.with_client(client);
@@ -245,6 +288,28 @@ impl RestCatalogConfig {
         self.props.get("oauth2-server-uri").cloned()
     }
 
+    /// Parse only the effective value, after server defaults and overrides are merged.
+    fn page_size(&self) -> Result<Option<NonZeroU32>> {
+        self.props
+            .get(REST_CATALOG_PROP_PAGE_SIZE)
+            .map(|value| {
+                let invalid_page_size = || {
+                    Error::new(
+                        ErrorKind::DataInvalid,
+                        format!("Invalid {REST_CATALOG_PROP_PAGE_SIZE}: {value}"),
+                    )
+                };
+                let page_size = value
+                    .parse::<NonZeroU32>()
+                    .map_err(|err| invalid_page_size().with_source(err))?;
+                if page_size.get() > i32::MAX as u32 {
+                    return Err(invalid_page_size());
+                }
+                Ok(page_size)
+            })
+            .transpose()
+    }
+
     fn namespaces_endpoint(&self) -> String {
         self.url_prefixed(&["namespaces"])
     }
@@ -317,6 +382,42 @@ impl RestCatalogConfig {
             .unwrap_or(false)
     }
 
+    /// Builds the table cache for freshness-aware loading, or `None` when
+    /// `rest-table-cache.max-entries` is 0.
+    fn table_cache(&self) -> Result<Option<TableCache>> {
+        let parse = |key: &str, default: u64| -> Result<u64> {
+            self.props.get(key).map_or(Ok(default), |v| {
+                v.parse().map_err(|e| {
+                    Error::new(ErrorKind::DataInvalid, format!("Invalid {key}: {v}")).with_source(e)
+                })
+            })
+        };
+        let expire_after_write_ms = parse(
+            REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS,
+            TABLE_CACHE_EXPIRE_AFTER_WRITE_MS_DEFAULT,
+        )?;
+        let expire_after_write = Duration::from_millis(expire_after_write_ms);
+        // Zero is ambiguous: it could mean "disable" or "never expire".
+        if expire_after_write.is_zero() || expire_after_write > TABLE_CACHE_EXPIRE_AFTER_WRITE_MAX {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!(
+                    "Invalid {REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS}: {expire_after_write_ms} (must be between 1 ms and 1000 years)"
+                ),
+            ));
+        }
+        let max_entries = parse(
+            REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES,
+            TABLE_CACHE_MAX_ENTRIES_DEFAULT,
+        )?;
+        Ok((max_entries > 0).then(|| {
+            TableCache::builder()
+                .max_capacity(max_entries)
+                .time_to_live(expire_after_write)
+                .build()
+        }))
+    }
+
     /// Merge the `RestCatalogConfig` with the a [`CatalogConfig`] (fetched from the REST server).
     pub(crate) fn merge_with_config(mut self, mut config: CatalogConfig) -> Self {
         if let Some(uri) = config.overrides.remove(REST_CATALOG_PROP_URI) {
@@ -375,7 +476,7 @@ pub(crate) fn extra_headers_from_props(props: &HashMap<String, String>) -> Resul
         ),
         (
             header::USER_AGENT,
-            HeaderValue::from_str(&format!("iceberg-rs/{CARGO_PKG_VERSION}")).unwrap(),
+            HeaderValue::from_str(&format!("iceberg-rust/{CARGO_PKG_VERSION}")).unwrap(),
         ),
     ]);
 
@@ -453,6 +554,10 @@ struct RestCatalogClient {
     config: RestCatalogConfig,
     /// Capabilities the server advertises (see [`RestSessionCatalog::supports_endpoint`]).
     endpoints: HashSet<Endpoint>,
+    /// Validated page size from the merged runtime configuration.
+    page_size: Option<NonZeroU32>,
+    /// Tables reused when the server answers a load with `304 Not Modified`.
+    table_cache: Option<TableCache>,
 }
 
 impl Debug for RestCatalogClient {
@@ -491,6 +596,7 @@ impl RestCatalogClient {
             _ => crate::endpoint::DEFAULT_ENDPOINTS.clone(),
         };
         let config = user_config.clone().merge_with_config(catalog_config);
+        let page_size = config.page_size()?;
         let http_client = http_client.update_with(&config)?;
         // The manager is handed an unauthenticated client: its own
         // requests must not be signed by the session it is deriving.
@@ -501,10 +607,18 @@ impl RestCatalogClient {
         Ok(Self {
             auth_manager,
             catalog_session,
+            table_cache: config.table_cache()?,
             config,
             http_client,
             endpoints,
+            page_size,
         })
+    }
+
+    fn invalidate_table(&self, context: &SessionContext, table: &TableIdent) {
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(&(context.session_id().to_string(), table.clone()));
+        }
     }
 
     /// Testing only: the bearer token the catalog session would attach.
@@ -517,8 +631,22 @@ impl RestCatalogClient {
     async fn query_catalog(
         &self,
         context: &SessionContext,
-        request: HttpRequest,
+        mut request: HttpRequest,
     ) -> Result<HttpResponse> {
+        // A session's `header.`-prefixed properties become request headers, like the
+        // catalog's own `header.` properties (used for per-call credential vending).
+        for (key, value) in context.properties() {
+            if let Some(name) = key.strip_prefix("header.") {
+                let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    Error::new(ErrorKind::DataInvalid, "Invalid session header name").with_source(e)
+                })?;
+                let value = HeaderValue::from_str(value).map_err(|e| {
+                    Error::new(ErrorKind::DataInvalid, "Invalid session header value")
+                        .with_source(e)
+                })?;
+                request.headers_mut().insert(name, value);
+            }
+        }
         let session = self
             .auth_manager
             .contextual_session(context, Arc::clone(&self.catalog_session))
@@ -831,6 +959,7 @@ impl RestSessionCatalog {
         }
 
         let request = HttpRequest::build(request_builder)?;
+        client.invalidate_table(context, table);
         let http_response = client.query_catalog(context, request).await?;
 
         match http_response.status() {
@@ -940,6 +1069,7 @@ impl RestSessionCatalog {
         &self,
         metadata_location: Option<&str>,
         extra_config: Option<HashMap<String, String>>,
+        storage_credentials: Option<Vec<StorageCredential>>,
         table_ident: Option<&TableIdent>,
     ) -> Result<FileIO> {
         let mut props = self.client().await?.config.props.clone();
@@ -962,22 +1092,34 @@ impl RestSessionCatalog {
             ));
         }
 
-        let factory = self.storage_factory.clone().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Unexpected,
-                "StorageFactory must be provided for RestCatalog. Use `with_storage_factory` to configure it.",
-            )
-        })?;
+        // Require a StorageFactory to be provided
+        let factory = self
+            .storage_factory
+            .clone()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unexpected,
+                    "StorageFactory must be provided for REST catalog table operations. Use `with_storage_factory` to configure it.",
+                )
+            })?;
 
-        let mut builder = FileIOBuilder::new(factory).with_props(props);
+        let config = StorageConfig::builder()
+            .props(props)
+            .storage_credentials(storage_credentials.unwrap_or_default())
+            .build();
+        // The table identity and metadata location are set after `with_config`, which
+        // replaces the whole config: a credential-refreshing `StorageFactory` (the fork's
+        // `RefreshableStorageFactory`) reads them back from the props to refresh credentials.
+        let mut builder = FileIOBuilder::new(factory).with_config(config);
         if let Some(location) = metadata_location {
             builder = builder.with_location(location);
         }
         if let Some(ident) = table_ident {
             builder = builder.with_table_ident(ident.clone());
         }
+        let file_io = builder.build();
 
-        Ok(builder.build())
+        Ok(file_io)
     }
 
     /// Invalidate the current token without generating a new one. On the next request, the client
@@ -996,120 +1138,6 @@ impl RestSessionCatalog {
     pub async fn regenerate_token(&self) -> Result<()> {
         self.client().await?.catalog_session.invalidate();
         Ok(())
-    }
-
-    /// Resolve catalog-vended storage credentials into the config HashMap.
-    ///
-    /// Finds the best-match credential by prefix from the catalog response and merges
-    /// it into `config`. If no vended credentials are present, config is unchanged.
-    fn resolve_storage_credentials(
-        &self,
-        metadata_location: Option<&String>,
-        storage_credentials: Option<Vec<StorageCredential>>,
-        config: &mut HashMap<String, String>,
-    ) {
-        let Some(storage_credentials) = storage_credentials else {
-            return;
-        };
-
-        // Find the credential with the longest prefix that matches the metadata_location
-        let mut best_match: Option<&StorageCredential> = None;
-        let mut longest_prefix_len = 0;
-
-        if let Some(metadata_location) = metadata_location {
-            for cred in &storage_credentials {
-                if metadata_location.starts_with(&cred.prefix)
-                    && cred.prefix.len() > longest_prefix_len
-                {
-                    longest_prefix_len = cred.prefix.len();
-                    best_match = Some(cred);
-                }
-            }
-        }
-
-        if let Some(cred) = best_match {
-            config.extend(cred.config.clone());
-        }
-    }
-
-    /// The actual logic for loading table, that supports loading vended credentials if requested.
-    async fn load_table_internal(
-        &self,
-        context: &SessionContext,
-        table_ident: &TableIdent,
-        load_credentials: bool,
-    ) -> Result<Table> {
-        let client = self.client().await?;
-
-        let mut request_builder = client
-            .http_client
-            .request(Method::GET, client.config.table_endpoint(table_ident));
-
-        if load_credentials {
-            request_builder =
-                request_builder.header("X-Iceberg-Access-Delegation", "vended-credentials");
-        }
-
-        let request = HttpRequest::build(request_builder)?;
-
-        let http_response = client.query_catalog(context, request).await?;
-
-        let response = match http_response.status() {
-            StatusCode::OK | StatusCode::NOT_MODIFIED => {
-                deserialize_catalog_response::<LoadTableResult>(http_response)?
-            }
-            StatusCode::NOT_FOUND => {
-                return Err(Error::new(
-                    ErrorKind::TableNotFound,
-                    "Tried to load a table that does not exist",
-                ));
-            }
-            _ => {
-                return Err(deserialize_unexpected_catalog_error(
-                    http_response,
-                    client.http_client.disable_header_redaction(),
-                ));
-            }
-        };
-
-        // Build config with proper precedence, with each next config overriding previous one:
-        // 1. response.config (server defaults)
-        // 2. user_config.props (user configuration)
-        // 3. storage_credentials (vended credentials - highest priority)
-        let mut config: HashMap<String, String> = response
-            .config
-            .into_iter()
-            .chain(self.user_config.props.clone())
-            .collect();
-
-        self.resolve_storage_credentials(
-            response.metadata_location.as_ref(),
-            response.storage_credentials,
-            &mut config,
-        );
-
-        let file_io = self
-            .load_file_io(
-                response.metadata_location.as_deref(),
-                Some(config),
-                Some(table_ident),
-            )
-            .await?;
-
-        let mut table_builder = Table::builder()
-            .identifier(table_ident.clone())
-            .file_io(file_io)
-            .metadata(response.metadata)
-            .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
-            table_builder = table_builder.kms_client(kms_client);
-        }
-
-        if let Some(metadata_location) = response.metadata_location {
-            table_builder.metadata_location(metadata_location).build()
-        } else {
-            table_builder.build()
-        }
     }
 
     /// Load vended credentials for a table from the catalog.
@@ -1140,128 +1168,40 @@ impl RestSessionCatalog {
         }
     }
 
+    /// A fresh session that asks the catalog to vend storage credentials for its requests,
+    /// through the `header.`-prefixed session property `RestCatalogClient::query_catalog`
+    /// adds to each request. Being fresh, its table loads never hit the table cache, which
+    /// only holds loads that vended no credentials.
+    fn vended_credentials_context() -> SessionContext {
+        SessionContext::builder()
+            .properties(HashMap::from([(
+                format!("header.{ACCESS_DELEGATION_HEADER}"),
+                "vended-credentials".to_string(),
+            )]))
+            .build()
+    }
+
     /// Load a table with vended credentials from the catalog.
     ///
     /// This method loads the table and automatically fetches short-lived credentials
-    /// for accessing the table's data files. The credentials are merged into the
-    /// FileIO configuration.
+    /// for accessing the table's data files. The FileIO uses them for the locations
+    /// under their prefixes.
     pub async fn load_table_with_credentials(&self, table_ident: &TableIdent) -> Result<Table> {
-        self.load_table_internal(&SessionContext::empty(), table_ident, true)
+        self.load_table(&Self::vended_credentials_context(), table_ident)
             .await
-    }
-
-    /// Internal method to create a table with optional credential vending.
-    async fn create_table_internal(
-        &self,
-        context: &SessionContext,
-        namespace: &NamespaceIdent,
-        creation: TableCreation,
-        load_credentials: bool,
-    ) -> Result<Table> {
-        let client = self.client().await?;
-
-        let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
-
-        let mut request_builder = client
-            .http_client
-            .request(Method::POST, client.config.tables_endpoint(namespace))
-            .json(&CreateTableRequest {
-                name: creation.name,
-                location: creation.location,
-                schema: creation.schema,
-                partition_spec: creation.partition_spec,
-                write_order: creation.sort_order,
-                stage_create: Some(false),
-                properties: creation.properties,
-            });
-
-        if load_credentials {
-            request_builder =
-                request_builder.header("X-Iceberg-Access-Delegation", "vended-credentials");
-        }
-
-        let request = HttpRequest::build(request_builder)?;
-
-        let http_response = client.query_catalog(context, request).await?;
-
-        let response = match http_response.status() {
-            StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
-            StatusCode::NOT_FOUND => {
-                return Err(Error::new(
-                    ErrorKind::NamespaceNotFound,
-                    "Tried to create a table under a namespace that does not exist",
-                ));
-            }
-            StatusCode::CONFLICT => {
-                return Err(Error::new(
-                    ErrorKind::TableAlreadyExists,
-                    "The table already exists",
-                ));
-            }
-            _ => {
-                return Err(deserialize_unexpected_catalog_error(
-                    http_response,
-                    client.http_client.disable_header_redaction(),
-                ));
-            }
-        };
-
-        let _metadata_location = response.metadata_location.as_ref().ok_or(Error::new(
-            ErrorKind::DataInvalid,
-            "Metadata location missing in `create_table` response!",
-        ))?;
-
-        // Build config with proper precedence, with each next config overriding previous one:
-        // 1. response.config (server defaults)
-        // 2. user_config.props (user configuration)
-        // 3. storage_credentials (vended credentials - highest priority)
-        let mut config: HashMap<String, String> = response
-            .config
-            .into_iter()
-            .chain(self.user_config.props.clone())
-            .collect();
-
-        self.resolve_storage_credentials(
-            response.metadata_location.as_ref(),
-            response.storage_credentials,
-            &mut config,
-        );
-
-        let file_io = self
-            .load_file_io(
-                response.metadata_location.as_deref(),
-                Some(config),
-                Some(&table_ident),
-            )
-            .await?;
-
-        let mut table_builder = Table::builder()
-            .identifier(table_ident.clone())
-            .file_io(file_io)
-            .metadata(response.metadata)
-            .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
-            table_builder = table_builder.kms_client(kms_client);
-        }
-
-        if let Some(metadata_location) = response.metadata_location {
-            table_builder.metadata_location(metadata_location).build()
-        } else {
-            table_builder.build()
-        }
     }
 
     /// Create a table with vended credentials from the catalog.
     ///
     /// This method creates the table and automatically fetches short-lived credentials
-    /// for accessing the table's data files. The credentials are merged into the
-    /// FileIO configuration.
+    /// for accessing the table's data files. The FileIO uses them for the locations
+    /// under their prefixes.
     pub async fn create_table_with_credentials(
         &self,
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
-        self.create_table_internal(&SessionContext::empty(), namespace, creation, true)
+        self.create_table(&Self::vended_credentials_context(), namespace, creation)
             .await
     }
 }
@@ -1278,10 +1218,15 @@ impl SessionCatalog for RestSessionCatalog {
         let client = self.client().await?;
         let endpoint = client.config.namespaces_endpoint();
         let mut namespaces = Vec::new();
-        let mut next_token = None;
+        // An empty initial token explicitly opts in to pagination.
+        let mut next_token = client.page_size.map(|_| String::new());
 
         loop {
             let mut request = client.http_client.request(Method::GET, endpoint.clone());
+
+            if let Some(page_size) = client.page_size {
+                request = request.query(&[("pageSize", page_size)]);
+            }
 
             // Filter on `parent={namespace}` if a parent namespace exists.
             if let Some(ns) = parent {
@@ -1463,10 +1408,15 @@ impl SessionCatalog for RestSessionCatalog {
         let client = self.client().await?;
         let endpoint = client.config.tables_endpoint(namespace);
         let mut identifiers = Vec::new();
-        let mut next_token = None;
+        // An empty initial token explicitly opts in to pagination.
+        let mut next_token = client.page_size.map(|_| String::new());
 
         loop {
             let mut request = client.http_client.request(Method::GET, endpoint.clone());
+
+            if let Some(page_size) = client.page_size {
+                request = request.query(&[("pageSize", page_size)]);
+            }
 
             if let Some(token) = next_token {
                 request = request.query(&[("pageToken", token)]);
@@ -1518,8 +1468,83 @@ impl SessionCatalog for RestSessionCatalog {
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
-        self.create_table_internal(context, namespace, creation, false)
-            .await
+        let client = self.client().await?;
+
+        let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
+
+        let request = HttpRequest::build(
+            client
+                .http_client
+                .request(Method::POST, client.config.tables_endpoint(namespace))
+                .json(&CreateTableRequest {
+                    name: creation.name,
+                    location: creation.location,
+                    schema: creation.schema,
+                    partition_spec: creation.partition_spec,
+                    write_order: creation.sort_order,
+                    stage_create: Some(false),
+                    properties: creation.properties,
+                }),
+        )?;
+
+        let http_response = client.query_catalog(context, request).await?;
+
+        let response = match http_response.status() {
+            StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
+            StatusCode::NOT_FOUND => {
+                return Err(Error::new(
+                    ErrorKind::NamespaceNotFound,
+                    "Tried to create a table under a namespace that does not exist",
+                ));
+            }
+            StatusCode::CONFLICT => {
+                return Err(Error::new(
+                    ErrorKind::TableAlreadyExists,
+                    "The table already exists",
+                ));
+            }
+            _ => {
+                return Err(deserialize_unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                ));
+            }
+        };
+
+        let metadata_location = response.metadata_location.as_ref().ok_or(Error::new(
+            ErrorKind::DataInvalid,
+            "Metadata location missing in `create_table` response!",
+        ))?;
+
+        let config = response
+            .config
+            .into_iter()
+            .chain(self.user_config.props.clone())
+            .collect();
+
+        let file_io = self
+            .load_file_io(
+                Some(metadata_location),
+                Some(config),
+                response.storage_credentials,
+                Some(&table_ident),
+            )
+            .await?;
+
+        let mut table_builder = Table::builder()
+            .identifier(table_ident.clone())
+            .file_io(file_io)
+            .metadata(response.metadata)
+            .runtime(self.runtime.clone());
+        if let Some(kms_client) = self.kms_client.clone() {
+            table_builder = table_builder.kms_client(kms_client);
+        }
+
+        if let Some(metadata_location) = response.metadata_location {
+            table_builder.metadata_location(metadata_location).build()
+        } else {
+            table_builder.build()
+        }
     }
 
     /// Load table from the catalog.
@@ -1532,7 +1557,106 @@ impl SessionCatalog for RestSessionCatalog {
         context: &SessionContext,
         table_ident: &TableIdent,
     ) -> Result<Table> {
-        self.load_table_internal(context, table_ident, false).await
+        let client = self.client().await?;
+        let cache = client.table_cache.as_ref().map(|cache| {
+            let key = (context.session_id().to_string(), table_ident.clone());
+            (cache, key)
+        });
+        let cached = cache.as_ref().and_then(|(cache, key)| cache.get(key));
+
+        let mut request_builder = client
+            .http_client
+            .request(Method::GET, client.config.table_endpoint(table_ident));
+        if let Some((etag, _)) = &cached {
+            request_builder = request_builder.header(header::IF_NONE_MATCH, etag);
+        }
+        let request = HttpRequest::build(request_builder)?;
+
+        let http_response = client.query_catalog(context, request).await?;
+
+        let (response, etag) = match http_response.status() {
+            StatusCode::OK => {
+                let etag = http_response
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                (
+                    deserialize_catalog_response::<LoadTableResult>(http_response)?,
+                    etag,
+                )
+            }
+            StatusCode::NOT_MODIFIED => {
+                return cached.map(|(_, table)| table).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Unexpected,
+                        "Received 304 Not Modified for a table load without If-None-Match",
+                    )
+                });
+            }
+            StatusCode::NOT_FOUND => {
+                client.invalidate_table(context, table_ident);
+                return Err(Error::new(
+                    ErrorKind::TableNotFound,
+                    "Tried to load a table that does not exist",
+                ));
+            }
+            _ => {
+                return Err(deserialize_unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                ));
+            }
+        };
+
+        let vends_credentials = response
+            .storage_credentials
+            .as_ref()
+            .is_some_and(|credentials| !credentials.is_empty())
+            || response
+                .config
+                .keys()
+                .any(|key| is_short_lived_credential(key));
+
+        let config = response
+            .config
+            .into_iter()
+            .chain(self.user_config.props.clone())
+            .collect();
+
+        let file_io = self
+            .load_file_io(
+                response.metadata_location.as_deref(),
+                Some(config),
+                response.storage_credentials,
+                Some(table_ident),
+            )
+            .await?;
+
+        let mut table_builder = Table::builder()
+            .identifier(table_ident.clone())
+            .file_io(file_io)
+            .metadata(response.metadata)
+            .runtime(self.runtime.clone());
+        if let Some(kms_client) = self.kms_client.clone() {
+            table_builder = table_builder.kms_client(kms_client);
+        }
+
+        let table = if let Some(metadata_location) = response.metadata_location {
+            table_builder.metadata_location(metadata_location).build()
+        } else {
+            table_builder.build()
+        }?;
+
+        // A load racing a change to this table may cache the pre-change table;
+        // the next load's `If-None-Match` check replaces it.
+        if let Some((cache, key)) = cache {
+            match etag {
+                Some(etag) if !vends_credentials => cache.insert(key, (etag, table.clone())),
+                _ => cache.invalidate(&key),
+            }
+        }
+        Ok(table)
     }
 
     /// Drop a table from the catalog.
@@ -1583,6 +1707,7 @@ impl SessionCatalog for RestSessionCatalog {
                 }),
         )?;
 
+        client.invalidate_table(context, src);
         let http_response = client.query_catalog(context, request).await?;
 
         match http_response.status() {
@@ -1626,6 +1751,7 @@ impl SessionCatalog for RestSessionCatalog {
                 }),
         )?;
 
+        client.invalidate_table(context, table_ident);
         let http_response = client.query_catalog(context, request).await?;
 
         let response: LoadTableResult = match http_response.status() {
@@ -1655,9 +1781,19 @@ impl SessionCatalog for RestSessionCatalog {
             "Metadata location missing in `register_table` response!",
         ))?;
 
-        // TODO: Support vended credentials here.
+        let config = response
+            .config
+            .into_iter()
+            .chain(self.user_config.props.clone())
+            .collect();
+
         let file_io = self
-            .load_file_io(Some(metadata_location), None, None)
+            .load_file_io(
+                Some(metadata_location),
+                Some(config),
+                response.storage_credentials,
+                Some(table_ident),
+            )
             .await?;
 
         let mut table_builder = Table::builder()
@@ -1693,6 +1829,7 @@ impl SessionCatalog for RestSessionCatalog {
                 }),
         )?;
 
+        client.invalidate_table(context, commit.identifier());
         let http_response = client.query_catalog(context, request).await?;
 
         let response: CommitTableResponse = match http_response.status() {
@@ -1738,7 +1875,7 @@ impl SessionCatalog for RestSessionCatalog {
 
         // TODO: Support vended credentials here.
         let file_io = self
-            .load_file_io(Some(&response.metadata_location), None, None)
+            .load_file_io(Some(&response.metadata_location), None, None, None)
             .await?;
 
         let mut table_builder = Table::builder()
@@ -1787,6 +1924,21 @@ impl Default for RestSessionCatalogBuilder {
 }
 
 impl RestSessionCatalogBuilder {
+    /// Sets the requested page size for namespace and table listings.
+    ///
+    /// List operations still return all results. Without a page size, no
+    /// `pageSize` is sent. Precedence, lowest to highest: server defaults, this
+    /// value, [`REST_CATALOG_PROP_PAGE_SIZE`] passed to [`load`](Self::load), and
+    /// server overrides. Catalog operations fail with [`ErrorKind::DataInvalid`]
+    /// if the effective value is not in `1..=i32::MAX`.
+    pub fn with_page_size(mut self, page_size: NonZeroU32) -> Self {
+        self.config.props.insert(
+            REST_CATALOG_PROP_PAGE_SIZE.to_string(),
+            page_size.to_string(),
+        );
+        self
+    }
+
     /// Configures the catalog with a custom HTTP client.
     pub fn with_client(mut self, client: Client) -> Self {
         self.config.client = Some(client);
@@ -1902,10 +2054,9 @@ impl RestSessionCatalogBuilder {
         }
 
         // Collect other remaining properties
-        self.config.props = props
-            .into_iter()
-            .filter(|(k, _)| k != REST_CATALOG_PROP_URI && k != REST_CATALOG_PROP_WAREHOUSE)
-            .collect();
+        self.config.props.extend(props);
+        self.config.props.remove(REST_CATALOG_PROP_URI);
+        self.config.props.remove(REST_CATALOG_PROP_WAREHOUSE);
 
         async move {
             if self.config.name.is_none() {
@@ -1953,7 +2104,7 @@ mod tests {
     };
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg_test_utils::test_runtime;
-    use mockito::{Mock, Server, ServerGuard};
+    use mockito::{Matcher, Mock, Server, ServerGuard};
     use serde_json::json;
     use uuid::uuid;
 
@@ -2077,6 +2228,286 @@ mod tests {
             Runtime::current(),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn test_page_size_precedence() {
+        // Server default < builder < load properties < server override.
+        for (default, builder, property, override_value, expected) in [
+            (Some("10"), None, None, None, 10),
+            (Some("10"), Some(20), None, None, 20),
+            (None, Some(20), None, None, 20),
+            (Some("10"), None, Some("30"), None, 30),
+            (Some("10"), Some(20), Some("30"), None, 30),
+            (Some("10"), Some(20), Some("30"), Some("40"), 40),
+            (None, None, None, Some("40"), 40),
+            (None, Some(1), None, None, 1),
+            (None, Some(i32::MAX as u32), None, None, i32::MAX as u32),
+            // Invalid lower-priority values must not reject a valid effective value.
+            (Some("invalid"), Some(20), None, None, 20),
+            (None, Some(20), Some("0"), Some("40"), 40),
+            (None, Some(u32::MAX), None, Some("40"), 40),
+        ] {
+            let mut server = Server::new_async().await;
+            let page_size_props = |value: Option<&str>| -> HashMap<String, String> {
+                value
+                    .map(|value| (REST_CATALOG_PROP_PAGE_SIZE.to_string(), value.to_string()))
+                    .into_iter()
+                    .collect()
+            };
+            let config_mock = server
+                .mock("GET", "/v1/config")
+                .with_status(200)
+                .with_body(
+                    json!({
+                        "defaults": page_size_props(default),
+                        "overrides": page_size_props(override_value),
+                    })
+                    .to_string(),
+                )
+                .create_async()
+                .await;
+            let list_mock = server
+                .mock("GET", "/v1/namespaces")
+                .match_query(Matcher::UrlEncoded("pageSize".into(), expected.to_string()))
+                .with_status(200)
+                .with_body(r#"{"namespaces": []}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let mut builder_config = RestCatalogBuilder::default();
+            if let Some(page_size) = builder {
+                builder_config = builder_config.with_page_size(NonZeroU32::new(page_size).unwrap());
+            }
+            let mut props = page_size_props(property);
+            props.insert(REST_CATALOG_PROP_URI.to_string(), server.url());
+            let catalog = builder_config.load("test", props).await.unwrap();
+
+            catalog.list_namespaces(None).await.unwrap_or_else(|err| {
+                panic!(
+                    "default={default:?}, builder={builder:?}, property={property:?}, \
+                     override={override_value:?}, expected={expected}: {err}"
+                )
+            });
+            config_mock.assert_async().await;
+            list_mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_page_size_pagination() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let catalog = RestCatalogBuilder::default()
+            .with_page_size(NonZeroU32::MIN)
+            .load(
+                "test",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.url())]),
+            )
+            .await
+            .unwrap();
+
+        let mut mocks = Vec::new();
+        for (endpoint, parent, first_body, empty_body, last_body) in [
+            (
+                "/v1/namespaces",
+                Some("parent\u{1f}child"),
+                json!({"namespaces": [["ns1"]], "next-page-token": "next/+"}),
+                json!({"namespaces": [], "next-page-token": "last"}),
+                json!({"namespaces": [["ns2"]], "next-page-token": null}),
+            ),
+            (
+                "/v1/namespaces/ns1/tables",
+                None,
+                json!({"identifiers": [{"namespace": ["ns1"], "name": "t1"}], "next-page-token": "next/+"}),
+                json!({"identifiers": [], "next-page-token": "last"}),
+                json!({"identifiers": [{"namespace": ["ns1"], "name": "t2"}]}),
+            ),
+        ] {
+            // Page 1 opts in with an empty token. Later tokens and the multipart
+            // parent must survive URL encoding, independent of query parameter order.
+            // The empty middle page must not terminate pagination.
+            for (token, body) in [
+                ("", first_body),
+                ("next/+", empty_body),
+                ("last", last_body),
+            ] {
+                let mut query = vec![
+                    Matcher::UrlEncoded("pageSize".into(), "1".into()),
+                    Matcher::UrlEncoded("pageToken".into(), token.into()),
+                ];
+                if let Some(parent) = parent {
+                    query.push(Matcher::UrlEncoded("parent".into(), parent.into()));
+                }
+                mocks.push(
+                    server
+                        .mock("GET", endpoint)
+                        .match_query(Matcher::AllOf(query))
+                        .with_status(200)
+                        .with_body(body.to_string())
+                        .expect(1)
+                        .create_async()
+                        .await,
+                );
+            }
+        }
+
+        let parent = NamespaceIdent::from_vec(vec!["parent".into(), "child".into()]).unwrap();
+        assert_eq!(catalog.list_namespaces(Some(&parent)).await.unwrap(), vec![
+            NamespaceIdent::new("ns1".into()),
+            NamespaceIdent::new("ns2".into())
+        ]);
+        let namespace = NamespaceIdent::new("ns1".into());
+        assert_eq!(catalog.list_tables(&namespace).await.unwrap(), vec![
+            TableIdent::new(namespace.clone(), "t1".into()),
+            TableIdent::new(namespace, "t2".into())
+        ]);
+        config_mock.assert_async().await;
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_page_size_is_not_a_result_limit() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let catalog = RestCatalogBuilder::default()
+            .with_page_size(NonZeroU32::MIN)
+            .load(
+                "test",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.url())]),
+            )
+            .await
+            .unwrap();
+
+        // A server may ignore pageSize and return all results without a next token.
+        let mut mocks = Vec::new();
+        for (endpoint, body) in [
+            ("/v1/namespaces", json!({"namespaces": [["ns1"], ["ns2"]]})),
+            (
+                "/v1/namespaces/ns1/tables",
+                json!({"identifiers": [
+                    {"namespace": ["ns1"], "name": "t1"},
+                    {"namespace": ["ns1"], "name": "t2"},
+                ]}),
+            ),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", endpoint)
+                    .match_query(Matcher::AllOf(vec![
+                        Matcher::UrlEncoded("pageSize".into(), "1".into()),
+                        Matcher::UrlEncoded("pageToken".into(), "".into()),
+                    ]))
+                    .with_status(200)
+                    .with_body(body.to_string())
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+
+        assert_eq!(catalog.list_namespaces(None).await.unwrap(), vec![
+            NamespaceIdent::new("ns1".into()),
+            NamespaceIdent::new("ns2".into())
+        ]);
+        let namespace = NamespaceIdent::new("ns1".into());
+        assert_eq!(catalog.list_tables(&namespace).await.unwrap(), vec![
+            TableIdent::new(namespace.clone(), "t1".into()),
+            TableIdent::new(namespace, "t2".into())
+        ]);
+        config_mock.assert_async().await;
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_page_size_absent() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let namespaces_mock = server
+            .mock("GET", "/v1/namespaces")
+            .match_query(Matcher::Missing)
+            .with_status(200)
+            .with_body(r#"{"namespaces": []}"#)
+            .create_async()
+            .await;
+        let tables_mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables")
+            .match_query(Matcher::Missing)
+            .with_status(200)
+            .with_body(r#"{"identifiers": []}"#)
+            .create_async()
+            .await;
+        let catalog = RestCatalogBuilder::default()
+            .load(
+                "test",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.url())]),
+            )
+            .await
+            .unwrap();
+
+        assert!(catalog.list_namespaces(None).await.unwrap().is_empty());
+        assert!(
+            catalog
+                .list_tables(&NamespaceIdent::new("ns1".into()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        config_mock.assert_async().await;
+        namespaces_mock.assert_async().await;
+        tables_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_invalid_page_size() {
+        for value in [
+            "",
+            "0",
+            "-1",
+            "abc",
+            "1.5",
+            "2147483648",
+            "4294967295",
+            "4294967296",
+        ] {
+            for source in ["defaults", "client", "overrides"] {
+                let mut server = Server::new_async().await;
+                let mut config = json!({"defaults": {}, "overrides": {}});
+                let mut props = HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.url())]);
+                if source == "client" {
+                    // Invalid client values must not fall back to a valid server default.
+                    config["defaults"][REST_CATALOG_PROP_PAGE_SIZE] = json!("1000");
+                    props.insert(REST_CATALOG_PROP_PAGE_SIZE.to_string(), value.to_string());
+                } else {
+                    config[source][REST_CATALOG_PROP_PAGE_SIZE] = json!(value);
+                }
+                let config_mock = server
+                    .mock("GET", "/v1/config")
+                    .with_status(200)
+                    .with_body(config.to_string())
+                    .create_async()
+                    .await;
+                let catalog = RestSessionCatalogBuilder::default()
+                    .load("test", props)
+                    .await
+                    .unwrap();
+                let err = catalog
+                    .list_namespaces(&SessionContext::empty(), None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::DataInvalid);
+                assert_eq!(
+                    err.message(),
+                    format!("Invalid {REST_CATALOG_PROP_PAGE_SIZE}: {value}")
+                );
+                config_mock.assert_async().await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -2316,13 +2747,9 @@ mod tests {
         let mut server = Server::new_async().await;
         let oauth_mock = server
             .mock("POST", "/v1/oauth/tokens")
-            .match_body(mockito::Matcher::Regex("scope=custom_scope".to_string()))
-            .match_body(mockito::Matcher::Regex(
-                "audience=custom_audience".to_string(),
-            ))
-            .match_body(mockito::Matcher::Regex(
-                "resource=custom_resource".to_string(),
-            ))
+            .match_body(Matcher::Regex("scope=custom_scope".to_string()))
+            .match_body(Matcher::Regex("audience=custom_audience".to_string()))
+            .match_body(Matcher::Regex("resource=custom_resource".to_string()))
             .with_status(200)
             .with_body(
                 r#"{
@@ -2375,7 +2802,7 @@ mod tests {
             ),
             (
                 header::USER_AGENT,
-                HeaderValue::from_str(&format!("iceberg-rs/{CARGO_PKG_VERSION}")).unwrap(),
+                HeaderValue::from_str(&format!("iceberg-rust/{CARGO_PKG_VERSION}")).unwrap(),
             ),
         ]);
         assert_eq!(headers, expected_headers);
@@ -2412,7 +2839,7 @@ mod tests {
             ),
             (
                 header::USER_AGENT,
-                HeaderValue::from_str(&format!("iceberg-rs/{CARGO_PKG_VERSION}")).unwrap(),
+                HeaderValue::from_str(&format!("iceberg-rust/{CARGO_PKG_VERSION}")).unwrap(),
             ),
             (
                 HeaderName::from_static("customized-header"),
@@ -2749,9 +3176,9 @@ mod tests {
             .match_header("x-tenant", "t1")
             // The default catalog scope must survive alongside the injected
             // audience (with_extra_oauth_params merges onto the defaults).
-            .match_body(mockito::Matcher::AllOf(vec![
-                mockito::Matcher::Regex("scope=catalog".to_string()),
-                mockito::Matcher::Regex("audience=aud-1".to_string()),
+            .match_body(Matcher::AllOf(vec![
+                Matcher::Regex("scope=catalog".to_string()),
+                Matcher::Regex("audience=aud-1".to_string()),
             ]))
             .with_status(200)
             .with_body(
@@ -2842,7 +3269,7 @@ mod tests {
         let token_mock = server
             .mock("POST", "/v1/oauth/tokens")
             .match_header("x-from", "manager")
-            .match_header("x-catalog-only", mockito::Matcher::Missing)
+            .match_header("x-catalog-only", Matcher::Missing)
             .with_status(200)
             .with_body(r#"{"access_token": "tok", "token_type": "Bearer"}"#)
             .create_async()
@@ -3017,7 +3444,7 @@ mod tests {
         let mut server = Server::new_async().await;
         let config_mock = server
             .mock("GET", "/v1/config")
-            .match_query(mockito::Matcher::UrlEncoded(
+            .match_query(Matcher::UrlEncoded(
                 "warehouse".to_string(),
                 "client-wh".to_string(),
             ))
@@ -3049,7 +3476,7 @@ mod tests {
         let mut server = Server::new_async().await;
         let config_mock = server
             .mock("GET", "/v1/config")
-            .match_query(mockito::Matcher::UrlEncoded(
+            .match_query(Matcher::UrlEncoded(
                 "warehouse".to_string(),
                 "client-wh".to_string(),
             ))
@@ -4269,6 +4696,430 @@ mod tests {
         rename_table_mock.assert_async().await;
     }
 
+    /// A `loadTable` body for `ns1.test1` whose `metadata-location` names `tag`.
+    fn load_table_body(tag: &str) -> serde_json::Value {
+        let file = File::open(format!(
+            "{}/testdata/load_table_response.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut body: serde_json::Value = serde_json::from_reader(BufReader::new(file)).unwrap();
+        body["metadata-location"] = json!(format!("s3://warehouse/{tag}.metadata.json"));
+        body
+    }
+
+    /// Mocks one `loadTable` of `ns1.test1` that expects `if_none_match` and
+    /// answers `status`, carrying `etag` if given.
+    async fn load_table_mock(
+        server: &mut ServerGuard,
+        if_none_match: Matcher,
+        status: usize,
+        etag: Option<&str>,
+    ) -> Mock {
+        let mut mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_header("if-none-match", if_none_match)
+            .with_status(status);
+        if let Some(etag) = etag {
+            mock = mock.with_header("etag", etag);
+            if status == 200 {
+                mock = mock.with_body(load_table_body(etag.trim_matches('"')).to_string());
+            }
+        }
+        mock.create_async().await
+    }
+
+    fn test_table_ident() -> TableIdent {
+        TableIdent::from_strs(["ns1", "test1"]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_load_table_revalidates_cached_table_with_etag() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let _v1 = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\"")).await;
+        let reuse_v1 = load_table_mock(&mut server, "\"v1\"".into(), 304, None).await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let context = SessionContext::empty();
+        let location = |table: Table| table.metadata_location().unwrap().to_string();
+
+        let v1 = "s3://warehouse/v1.metadata.json";
+        let v2 = "s3://warehouse/v2.metadata.json";
+        let ident = test_table_ident();
+        let load = || catalog.load_table(&context, &ident);
+        assert_eq!(location(load().await.unwrap()), v1);
+        assert_eq!(location(load().await.unwrap()), v1);
+
+        reuse_v1.remove_async().await;
+        let _v2 = load_table_mock(&mut server, "\"v1\"".into(), 200, Some("\"v2\"")).await;
+        let reuse_v2 = load_table_mock(&mut server, "\"v2\"".into(), 304, None).await;
+        assert_eq!(location(load().await.unwrap()), v2);
+        assert_eq!(location(load().await.unwrap()), v2);
+        reuse_v2.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_not_modified_without_cached_table() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let _load = load_table_mock(&mut server, Matcher::Missing, 304, None).await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+
+        let err = catalog
+            .load_table(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+    }
+
+    #[tokio::test]
+    async fn test_table_cache_is_per_session() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let miss = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
+            .await
+            .expect(2);
+        let hit = load_table_mock(&mut server, "\"v1\"".into(), 304, None).await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let session = |id: &str| SessionContext::builder().session_id(id.to_string()).build();
+
+        for id in ["a", "b", "a"] {
+            catalog
+                .load_table(&session(id), &test_table_ident())
+                .await
+                .unwrap();
+        }
+
+        miss.assert_async().await;
+        hit.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_table_cache_disabled_with_zero_max_entries() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let load = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
+            .await
+            .expect(2);
+        let catalog = session_catalog(
+            RestCatalogConfig::builder()
+                .uri(server.url())
+                .props(HashMap::from([(
+                    REST_CATALOG_PROP_TABLE_CACHE_MAX_ENTRIES.to_string(),
+                    "0".to_string(),
+                )]))
+                .build(),
+        );
+        let context = SessionContext::empty();
+
+        catalog
+            .load_table(&context, &test_table_ident())
+            .await
+            .unwrap();
+        catalog
+            .load_table(&context, &test_table_ident())
+            .await
+            .unwrap();
+
+        load.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_table_changes_invalidate_cached_table() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let miss = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
+            .await
+            .expect(5);
+        let hit = load_table_mock(&mut server, "\"v1\"".into(), 304, None).await;
+        let _drop = server
+            .mock("DELETE", "/v1/namespaces/ns1/tables/test1")
+            .with_status(204)
+            .create_async()
+            .await;
+        let _rename = server
+            .mock("POST", "/v1/tables/rename")
+            .with_status(204)
+            .create_async()
+            .await;
+        let _register = server
+            .mock("POST", "/v1/namespaces/ns1/register")
+            .with_status(200)
+            .with_body(load_table_body("v1").to_string())
+            .create_async()
+            .await;
+        let _commit = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/update_table_response.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogConfig::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        );
+        let ident = test_table_ident();
+
+        // After each change the next load must miss the cache; only the
+        // commit's own refresh is answered from it.
+        catalog.load_table(&ident).await.unwrap();
+        catalog.drop_table(&ident).await.unwrap();
+        catalog.load_table(&ident).await.unwrap();
+        let dest = TableIdent::from_strs(["ns1", "test2"]).unwrap();
+        catalog.rename_table(&ident, &dest).await.unwrap();
+        catalog.load_table(&ident).await.unwrap();
+        let location = "s3://warehouse/v1.metadata.json".to_string();
+        catalog.register_table(&ident, location).await.unwrap();
+        let table = catalog.load_table(&ident).await.unwrap();
+        let tx = Transaction::new(&table);
+        tx.update_table_properties()
+            .set("k".to_string(), "v".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        catalog.load_table(&ident).await.unwrap();
+
+        miss.assert_async().await;
+        hit.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_404_invalidates_cached_table() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let miss = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
+            .await
+            .expect(2);
+        let _gone = load_table_mock(&mut server, "\"v1\"".into(), 404, None).await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let context = SessionContext::empty();
+        let ident = test_table_ident();
+
+        catalog.load_table(&context, &ident).await.unwrap();
+        let err = catalog.load_table(&context, &ident).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TableNotFound);
+        catalog.load_table(&context, &ident).await.unwrap();
+
+        miss.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_vending_credentials_evicts_cached_table() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let miss = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
+            .await
+            .expect(2);
+        let mut body = load_table_body("v2");
+        body["storage-credentials"] = json!([{
+            "prefix": "s3://warehouse/",
+            "config": { "s3.session-token": "token" },
+        }]);
+        let _vended = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_header("if-none-match", "\"v1\"")
+            .with_status(200)
+            .with_header("etag", "\"v2\"")
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let context = SessionContext::empty();
+
+        for _ in 0..3 {
+            catalog
+                .load_table(&context, &test_table_ident())
+                .await
+                .unwrap();
+        }
+
+        miss.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_with_vended_credentials_is_not_cached() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let mut body = load_table_body("v1");
+        body["config"] = json!({ "s3.session-token": "token" });
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_header("if-none-match", Matcher::Missing)
+            .with_status(200)
+            .with_header("etag", "\"v1\"")
+            .with_body(body.to_string())
+            .expect(2)
+            .create_async()
+            .await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let context = SessionContext::empty();
+
+        catalog
+            .load_table(&context, &test_table_ident())
+            .await
+            .unwrap();
+        catalog
+            .load_table(&context, &test_table_ident())
+            .await
+            .unwrap();
+
+        load.assert_async().await;
+    }
+
+    /// A `loadTable` body vending a storage credential, and that credential.
+    fn load_table_body_with_credential() -> (serde_json::Value, StorageCredential) {
+        let credential = StorageCredential::new(
+            "s3://warehouse/database/table",
+            HashMap::from([("s3.access-key-id".to_string(), "vended".to_string())]),
+        )
+        .unwrap();
+        let mut body = load_table_body("v1");
+        body["storage-credentials"] =
+            json!([{ "prefix": credential.prefix(), "config": credential.config() }]);
+        (body, credential)
+    }
+
+    /// The fork's per-call credential load goes to the catalog with the delegation header
+    /// even when a plain load of the table is cached: a `304` on that entry would hand back
+    /// a table without credentials. (How the credentials reach the FileIO is covered by
+    /// upstream's `test_load_table_passes_vended_credentials_to_file_io`.)
+    #[tokio::test]
+    async fn test_load_table_with_credentials_bypasses_table_cache() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let plain = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_header("x-iceberg-access-delegation", Matcher::Missing)
+            .match_header("if-none-match", Matcher::Missing)
+            .with_status(200)
+            .with_header("etag", "\"v1\"")
+            .with_body(load_table_body("v1").to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let (body, _) = load_table_body_with_credential();
+        let vended = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_header("x-iceberg-access-delegation", "vended-credentials")
+            .match_header("if-none-match", Matcher::Missing)
+            .with_status(200)
+            .with_header("etag", "\"v1\"")
+            .with_body(body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+
+        catalog
+            .load_table(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap();
+        catalog
+            .load_table_with_credentials(&test_table_ident())
+            .await
+            .unwrap();
+
+        plain.assert_async().await;
+        vended.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_load_table_passes_vended_credentials_to_file_io() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let (body, credential) = load_table_body_with_credential();
+        let load = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .match_header("x-iceberg-access-delegation", "vended-credentials")
+            .with_status(200)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let catalog = session_catalog(
+            RestCatalogConfig::builder()
+                .uri(server.url())
+                .props(HashMap::from([(
+                    "header.X-Iceberg-Access-Delegation".to_string(),
+                    "vended-credentials".to_string(),
+                )]))
+                .build(),
+        );
+
+        let table = catalog
+            .load_table(&SessionContext::empty(), &test_table_ident())
+            .await
+            .unwrap();
+
+        assert_eq!(table.file_io().config().storage_credentials(), [credential]);
+        load.assert_async().await;
+    }
+
+    #[test]
+    fn test_table_cache_rejects_out_of_range_expiry() {
+        for value in ["0", "31536000000001"] {
+            let config = RestCatalogConfig::builder()
+                .uri("http://localhost".to_string())
+                .props(HashMap::from([(
+                    REST_CATALOG_PROP_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS.to_string(),
+                    value.to_string(),
+                )]))
+                .build();
+
+            assert_eq!(
+                config.table_cache().unwrap_err().kind(),
+                ErrorKind::DataInvalid
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_short_lived_credential() {
+        for key in [
+            "S3.Session-Token",
+            "gcs.oauth2.token",
+            "adls.sas-token.account",
+        ] {
+            assert!(is_short_lived_credential(key), "{key}");
+        }
+        for key in ["s3.sse.key", "s3.access-key-id", "encryption.key-id"] {
+            assert!(!is_short_lived_credential(key), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_drop_still_invalidates_cached_table() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let load = load_table_mock(&mut server, Matcher::Missing, 200, Some("\"v1\""))
+            .await
+            .expect(2);
+        // Cut the connection mid-response so the drop fails inside `query_catalog`.
+        let _drop = server
+            .mock("DELETE", "/v1/namespaces/ns1/tables/test1")
+            .with_chunked_body(|_| Err(std::io::Error::other("connection reset")))
+            .create_async()
+            .await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let context = SessionContext::empty();
+        let ident = test_table_ident();
+
+        catalog.load_table(&context, &ident).await.unwrap();
+        catalog.drop_table(&context, &ident).await.unwrap_err();
+        catalog.load_table(&context, &ident).await.unwrap();
+
+        load.assert_async().await;
+    }
+
     #[tokio::test]
     async fn test_load_table_404() {
         let mut server = Server::new_async().await;
@@ -4304,6 +5155,62 @@ mod tests {
 
         config_mock.assert_async().await;
         rename_table_mock.assert_async().await;
+    }
+
+    /// Only the `_with_credentials` variant asks the catalog to vend credentials.
+    #[tokio::test]
+    async fn test_create_table_with_credentials_sends_access_delegation() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let response = std::fs::read_to_string(format!(
+            "{}/testdata/create_table_response.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let plain = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .match_header("x-iceberg-access-delegation", Matcher::Missing)
+            .with_status(200)
+            .with_body(&response)
+            .expect(1)
+            .create_async()
+            .await;
+        let vended = server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .match_header("x-iceberg-access-delegation", "vended-credentials")
+            .with_status(200)
+            .with_body(&response)
+            .expect(1)
+            .create_async()
+            .await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+        let namespace = NamespaceIdent::from_strs(["ns1"]).unwrap();
+        let creation = || {
+            TableCreation::builder()
+                .name("test1".to_string())
+                .schema(
+                    Schema::builder()
+                        .with_fields(vec![
+                            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                                .into(),
+                        ])
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+        };
+
+        catalog
+            .create_table(&SessionContext::empty(), &namespace, creation())
+            .await
+            .unwrap();
+        catalog
+            .create_table_with_credentials(&namespace, creation())
+            .await
+            .unwrap();
+
+        plain.assert_async().await;
+        vended.assert_async().await;
     }
 
     #[tokio::test]
@@ -4787,6 +5694,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_register_table_passes_vended_config_and_credentials_to_file_io() {
+        let mut server = Server::new_async().await;
+        let _config = create_config_mock(&mut server).await;
+        let (body, credential) = load_table_body_with_credential();
+        let register = server
+            .mock("POST", "/v1/namespaces/ns1/register")
+            .with_status(200)
+            .with_body(body.to_string())
+            .create_async()
+            .await;
+        let catalog = session_catalog(RestCatalogConfig::builder().uri(server.url()).build());
+
+        let table = catalog
+            .register_table(
+                &SessionContext::empty(),
+                &test_table_ident(),
+                "s3://warehouse/v1.metadata.json".to_string(),
+            )
+            .await
+            .unwrap();
+
+        let config = table.file_io().config();
+        assert_eq!(config.get("region").map(String::as_str), Some("us-west-2"));
+        assert_eq!(config.storage_credentials(), [credential]);
+        register.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_register_table_404() {
         let mut server = Server::new_async().await;
 
@@ -4956,7 +5891,7 @@ mod tests {
                 let mut row_count = 0;
 
                 let mut stream = scan
-                    .to_arrow()
+                    .to_arrow(Default::default())
                     .await
                     .expect("Failed to create arrow stream");
 
@@ -4996,7 +5931,7 @@ mod tests {
                 let scan = table.scan().build().expect("Failed to build scan");
 
                 // Try to create arrow stream - this should fail when accessing manifest list
-                match scan.to_arrow().await {
+                match scan.to_arrow(Default::default()).await {
                     Ok(_stream) => {
                         panic!(
                             "Stream creation succeeded without vended credentials - this should not happen!"
@@ -5037,10 +5972,7 @@ mod tests {
                 _table_ident: &TableIdent,
                 _location: &str,
             ) -> Result<StorageCredential> {
-                Ok(StorageCredential {
-                    prefix: "s3://".to_string(),
-                    config: HashMap::new(),
-                })
+                StorageCredential::new("s3://", HashMap::new())
             }
         }
 

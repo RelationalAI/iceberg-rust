@@ -3884,3 +3884,69 @@ async fn test_equality_delete_multi_column() {
         ])
         .await;
 }
+
+/// A data file that was live at `from`, written before its identity partition source was
+/// promoted from `int` to `long`, is collected with its partition widened to `long`, like
+/// the equality deletes in the delete index. Otherwise an equality delete added in the scan
+/// range never matches it.
+#[tokio::test]
+async fn test_from_snapshot_entries_have_promoted_partitions() {
+    use futures::StreamExt;
+
+    use crate::scan::incremental::IncrementalTableScan;
+    use crate::spec::{Literal, ManifestContentType, ManifestListWriter, Struct};
+    use crate::test_utils::scan::TableTestFixture;
+
+    let mut fixture = TableTestFixture::new();
+    fixture.setup_promoted_partition_with_eq_delete(true).await;
+    let table = fixture.table;
+    let metadata = table.metadata_ref();
+    let current = metadata.current_snapshot().unwrap().clone();
+    let parent = current.parent_snapshot(&metadata).unwrap();
+
+    // The fixture writes only the current snapshot's manifest list. The data file is an
+    // Existing entry from the parent, so the parent's list holds its manifest.
+    let data_manifest = table
+        .manifest_list_reader(&current)
+        .load()
+        .await
+        .unwrap()
+        .consume_entries()
+        .into_iter()
+        .find(|m| m.content == ManifestContentType::Data)
+        .unwrap();
+    let mut parent_list = ManifestListWriter::v2(
+        table
+            .file_io()
+            .new_output(parent.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap(),
+        parent.snapshot_id(),
+        parent.parent_snapshot_id(),
+        parent.sequence_number(),
+    );
+    parent_list
+        .add_manifests(vec![data_manifest].into_iter())
+        .unwrap();
+    parent_list.close().await.unwrap();
+
+    let (entries, mut errors) = IncrementalTableScan::spawn_manifest_entry_collection(
+        parent.clone(),
+        metadata.clone(),
+        current.schema(&metadata).unwrap(),
+        table.object_cache(),
+        1,
+        test_runtime(),
+    );
+    let entries: Vec<_> = entries.collect().await;
+    // The error channel closes without an error.
+    assert!(!matches!(errors.try_recv(), Ok(Some(_))));
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].data_file().partition(),
+        &Struct::from_iter([Some(Literal::long(7))])
+    );
+}

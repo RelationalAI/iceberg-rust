@@ -43,7 +43,8 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use iceberg::io::{
     FileMetadata, FileRead, FileWrite, InputFile, OutputFile, PROP_METADATA_LOCATION,
-    PROP_TABLE_IDENT, Storage, StorageConfig, StorageCredentialsLoader, StorageFactory,
+    PROP_TABLE_IDENT, Storage, StorageConfig, StorageCredential, StorageCredentialsLoader,
+    StorageFactory,
 };
 use iceberg::{Error, ErrorKind, NamespaceIdent, Result, TableIdent};
 use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
@@ -63,9 +64,14 @@ struct State {
     /// backend per call from the path's scheme rather than once at construction time —
     /// so, unlike the old fork design, this needs no separate scheme tracking at all.
     factory: Arc<dyn StorageFactory>,
-    /// Base configuration properties (endpoint, region, etc.), excluding credentials and
-    /// the two internal props consumed by [`RefreshableStorageFactory::build`].
+    /// Base configuration properties (endpoint, region, etc.), excluding the two internal
+    /// props consumed by [`RefreshableStorageFactory::build`].
     base_props: HashMap<String, String>,
+    /// The per-prefix storage credentials the backend is built with
+    /// ([`StorageConfig::storage_credentials`]): those the catalog vended, each replaced by
+    /// the loader's credential for the same prefix once refreshed. Only `refresh` changes
+    /// them, under `refresh_lock`.
+    credentials: std::sync::Mutex<Vec<StorageCredential>>,
     credentials_loader: Arc<dyn StorageCredentialsLoader>,
     location: String,
     table_ident: TableIdent,
@@ -99,9 +105,15 @@ impl State {
             .credentials_loader
             .load_credentials(&self.table_ident, &self.location)
             .await?;
-        let mut props = self.base_props.clone();
-        props.extend(new_creds.config);
-        let new_backend = self.factory.build(&StorageConfig::from_props(props))?;
+        let credentials = {
+            let mut credentials = self.credentials.lock().expect("credentials lock poisoned");
+            credentials.retain(|credential| credential.prefix() != new_creds.prefix());
+            credentials.push(new_creds);
+            credentials.clone()
+        };
+        let new_backend = self
+            .factory
+            .build(&storage_config(&self.base_props, credentials))?;
 
         let mut guard = self.current.write().expect("current lock poisoned");
         let new_version = guard.1 + 1;
@@ -184,7 +196,7 @@ impl FileRead for RefreshableReader {
 ///
 /// `reader`/`writer` are handled specially, since both return a long-lived object
 /// rather than a single result:
-/// - `reader()`'s returned [`FileRead`] is wrapped ([`RefreshableReader`]) so every
+/// - `reader()`'s returned [`FileRead`] is wrapped (`RefreshableReader`) so every
 ///   subsequent `.read()` call gets this same retry-once treatment, not just the call
 ///   that constructed it — this crate's predecessor gave every read this protection
 ///   for a reader's whole lifetime (via an opendal-level accessor wrapper), and a
@@ -232,11 +244,25 @@ impl<'de> Deserialize<'de> for RefreshableStorage {
     }
 }
 
+/// The configuration a backend is built from: the base props, with each credential applied to
+/// locations under its prefix by the inner factory.
+fn storage_config(
+    base_props: &HashMap<String, String>,
+    credentials: Vec<StorageCredential>,
+) -> StorageConfig {
+    StorageConfig::builder()
+        .props(base_props.clone())
+        .storage_credentials(credentials)
+        .build()
+}
+
 impl RefreshableStorage {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         initial_backend: Arc<dyn Storage>,
         factory: Arc<dyn StorageFactory>,
         base_props: HashMap<String, String>,
+        credentials: Vec<StorageCredential>,
         credentials_loader: Arc<dyn StorageCredentialsLoader>,
         location: String,
         table_ident: TableIdent,
@@ -246,6 +272,7 @@ impl RefreshableStorage {
                 current: RwLock::new((initial_backend, 0)),
                 factory,
                 base_props,
+                credentials: std::sync::Mutex::new(credentials),
                 credentials_loader,
                 location,
                 table_ident,
@@ -515,12 +542,16 @@ impl StorageFactory for RefreshableStorageFactory {
             .clone()
             .unwrap_or_else(|| Arc::new(OpenDalResolvingStorageFactory::new()));
 
-        let initial_backend = inner_factory.build(&StorageConfig::from_props(props.clone()))?;
+        // Keep the catalog's per-prefix credentials: the inner factory routes each location to
+        // the credential for its prefix, and a refresh replaces them prefix by prefix.
+        let credentials = config.storage_credentials().to_vec();
+        let initial_backend = inner_factory.build(&storage_config(&props, credentials.clone()))?;
 
         Ok(Arc::new(RefreshableStorage::new(
             initial_backend,
             inner_factory,
             props,
+            credentials,
             Arc::clone(loader),
             location,
             table_ident,
@@ -630,8 +661,12 @@ mod tests {
     #[typetag::serde]
     impl StorageFactory for FakeStorageFactory {
         fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+            // Credentials arrive per prefix, as a real backend receives them.
             let version = config
-                .get("version")
+                .storage_credentials()
+                .iter()
+                .find_map(|credential| credential.config().get("version"))
+                .or_else(|| config.get("version"))
                 .map(|v| v.parse().unwrap())
                 .unwrap_or(0);
             Ok(Arc::new(FakeStorage {
@@ -662,10 +697,10 @@ mod tests {
             _location: &str,
         ) -> Result<StorageCredential> {
             let n = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(StorageCredential {
-                prefix: String::new(),
-                config: HashMap::from([("version".to_string(), n.to_string())]),
-            })
+            StorageCredential::new(
+                "memory://",
+                HashMap::from([("version".to_string(), n.to_string())]),
+            )
         }
     }
 
@@ -824,6 +859,90 @@ mod tests {
         assert_eq!(data, Bytes::from_static(b"hello"));
     }
 
+    /// The catalog's per-prefix credentials reach the inner factory, and a refresh replaces
+    /// only the credential for the refreshed prefix.
+    #[tokio::test]
+    async fn refresh_replaces_only_the_credential_for_its_prefix() {
+        #[derive(Debug, Default)]
+        struct CapturingFactory {
+            configs: std::sync::Mutex<Vec<StorageConfig>>,
+        }
+
+        #[typetag::serde]
+        impl StorageFactory for CapturingFactory {
+            fn build(&self, config: &StorageConfig) -> Result<Arc<dyn Storage>> {
+                self.configs.lock().unwrap().push(config.clone());
+                Ok(Arc::new(FakeStorage {
+                    version: self.configs.lock().unwrap().len() as u64 - 1,
+                    fail_until_version: 1,
+                    reader_calls: Arc::new(AtomicUsize::new(0)),
+                }))
+            }
+        }
+
+        impl Serialize for CapturingFactory {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.serialize_unit()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for CapturingFactory {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                <()>::deserialize(deserializer)?;
+                Ok(Self::default())
+            }
+        }
+
+        let credential = |prefix: &str, version: &str| {
+            StorageCredential::new(
+                prefix,
+                HashMap::from([("version".to_string(), version.to_string())]),
+            )
+            .unwrap()
+        };
+        let inner = Arc::new(CapturingFactory::default());
+        let loader = Arc::new(TrackingLoader {
+            call_count: AtomicUsize::new(0),
+        });
+        let factory = RefreshableStorageFactory::new(loader as _).with_factory(inner.clone());
+        let config = StorageConfig::builder()
+            .props(HashMap::from([(
+                "region".to_string(),
+                "us-east-1".to_string(),
+            )]))
+            .storage_credentials(vec![
+                credential("memory://", "0"),
+                credential("s3://other-bucket/", "other"),
+            ])
+            .build();
+
+        // The first read fails on the version-0 backend and triggers one refresh.
+        let storage = factory.build(&config).unwrap();
+        assert!(storage.exists("memory://table/file").await.unwrap());
+
+        let configs = inner.configs.lock().unwrap();
+        assert_eq!(configs.len(), 2);
+        for built in configs.iter() {
+            assert_eq!(built.get("region").map(String::as_str), Some("us-east-1"));
+            assert_eq!(built.get("version"), None);
+        }
+        assert_eq!(configs[0].storage_credentials(), [
+            credential("memory://", "0"),
+            credential("s3://other-bucket/", "other"),
+        ]);
+        let mut refreshed = configs[1].storage_credentials().to_vec();
+        refreshed.sort_by(|a, b| a.prefix().cmp(b.prefix()));
+        assert_eq!(refreshed, [
+            credential("memory://", "1"),
+            credential("s3://other-bucket/", "other"),
+        ]);
+    }
+
     #[tokio::test]
     async fn factory_build_parses_table_ident_and_location_from_props() {
         #[derive(Debug)]
@@ -839,10 +958,10 @@ mod tests {
                 location: &str,
             ) -> Result<StorageCredential> {
                 *self.captured.lock().unwrap() = Some((table_ident.clone(), location.to_string()));
-                Ok(StorageCredential {
-                    prefix: String::new(),
-                    config: HashMap::from([("version".to_string(), "1".to_string())]),
-                })
+                StorageCredential::new(
+                    "memory://",
+                    HashMap::from([("version".to_string(), "1".to_string())]),
+                )
             }
         }
 
