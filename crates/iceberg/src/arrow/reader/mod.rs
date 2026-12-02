@@ -180,6 +180,75 @@ mod tests {
     use crate::test_utils::test_runtime;
     use crate::util::available_parallelism;
 
+    mod coordinated_stream {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use arrow_array::{Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use futures::channel::mpsc::channel;
+        use futures::{SinkExt, StreamExt};
+
+        use super::super::coordinated_record_batch_stream;
+        use crate::{Error, ErrorKind, Result};
+
+        fn batch() -> RecordBatch {
+            let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap()
+        }
+
+        /// Sets the flag when dropped.
+        struct DropFlag(Arc<AtomicBool>);
+
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        #[tokio::test]
+        async fn yields_the_batches_and_ends_with_the_loop() {
+            let (mut tx, rx) = channel::<Result<RecordBatch>>(1);
+            let stream = coordinated_record_batch_stream(rx, async move {
+                tx.send(Ok(batch())).await.unwrap();
+                tx.send(Ok(batch())).await.unwrap();
+                Ok(())
+            });
+            let items: Vec<_> = stream.collect().await;
+            assert_eq!(items.len(), 2);
+            assert!(items.iter().all(|item| item.is_ok()));
+        }
+
+        #[tokio::test]
+        async fn a_failed_loop_fails_the_stream() {
+            let (tx, rx) = channel::<Result<RecordBatch>>(1);
+            let stream = coordinated_record_batch_stream(rx, async move {
+                drop(tx);
+                Err(Error::new(ErrorKind::Unexpected, "task panicked"))
+            });
+            let items: Vec<_> = stream.collect().await;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].as_ref().unwrap_err().message(), "task panicked");
+        }
+
+        #[tokio::test]
+        async fn dropping_the_stream_drops_the_loop() {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel::<Result<RecordBatch>>(1);
+            let guard = DropFlag(dropped.clone());
+            let mut stream = Box::pin(coordinated_record_batch_stream(rx, async move {
+                let _guard = guard;
+                let _tx = tx;
+                futures::future::pending::<()>().await;
+                Ok(())
+            }));
+            assert!(futures::poll!(stream.next()).is_pending());
+            assert!(!dropped.load(Ordering::SeqCst));
+            drop(stream);
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
+
     #[tokio::test]
     async fn deserialized_zero_concurrency_completes_reads() {
         let options: ArrowReaderOptions =

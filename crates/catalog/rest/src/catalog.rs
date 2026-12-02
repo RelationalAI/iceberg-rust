@@ -4989,8 +4989,10 @@ mod tests {
         (body, credential)
     }
 
-    /// A load that asks for vended credentials must not revalidate a cached entry, which
-    /// was loaded without credentials: a `304` would hand back a table that has none.
+    /// The fork's per-call credential load goes to the catalog with the delegation header
+    /// even when a plain load of the table is cached: a `304` on that entry would hand back
+    /// a table without credentials. (How the credentials reach the FileIO is covered by
+    /// upstream's `test_load_table_passes_vended_credentials_to_file_io`.)
     #[tokio::test]
     async fn test_load_table_with_credentials_bypasses_table_cache() {
         let mut server = Server::new_async().await;
@@ -5005,7 +5007,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let (body, credential) = load_table_body_with_credential();
+        let (body, _) = load_table_body_with_credential();
         let vended = server
             .mock("GET", "/v1/namespaces/ns1/tables/test1")
             .match_header("x-iceberg-access-delegation", "vended-credentials")
@@ -5022,20 +5024,11 @@ mod tests {
             .load_table(&SessionContext::empty(), &test_table_ident())
             .await
             .unwrap();
-        let table = catalog
+        catalog
             .load_table_with_credentials(&test_table_ident())
             .await
             .unwrap();
 
-        assert_eq!(
-            table.file_io().config().storage_credentials(),
-            std::slice::from_ref(&credential)
-        );
-        // The credential applies to its prefix only, not to the base props.
-        assert_eq!(
-            table.file_io().config().props().get("s3.access-key-id"),
-            None
-        );
         plain.assert_async().await;
         vended.assert_async().await;
     }
