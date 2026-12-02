@@ -37,10 +37,10 @@ use crate::metadata_columns::{
 use crate::partitioning::compute_unified_partition_type;
 use crate::scan::DeleteFileContext;
 use crate::scan::cache::ExpressionEvaluatorCache;
-use crate::scan::context::ManifestEntryContext;
+use crate::scan::context::{ManifestEntryContext, partition_types_differ};
 use crate::spec::{
-    DataContentType, ManifestEntryRef, ManifestStatus, Snapshot, SnapshotRef, SortOrderRef,
-    TableMetadataRef,
+    DataContentType, ManifestEntryRef, ManifestStatus, SchemaRef, Snapshot, SnapshotRef,
+    SortOrderRef, TableMetadataRef,
 };
 use crate::table::Table;
 use crate::util::available_parallelism;
@@ -587,6 +587,7 @@ impl IncrementalTableScan {
             Some(Self::spawn_manifest_entry_collection(
                 self.plan_context.from_snapshot.clone(),
                 self.plan_context.table_metadata.clone(),
+                self.plan_context.to_snapshot_schema.clone(),
                 self.plan_context.object_cache.clone(),
                 concurrency_limit_manifest_files,
                 rt.clone(),
@@ -797,8 +798,14 @@ impl IncrementalTableScan {
                             data_file_format: entry.file_format(),
                             schema: self.plan_context.to_snapshot_schema.clone(),
                             project_field_ids: self.plan_context.field_ids.as_ref().clone(),
-                            partition: None,
-                            partition_spec: None,
+                            // The file's partition constants let the delete predicate's
+                            // residual resolve identity-partition columns the file lacks.
+                            partition: Some(entry.data_file().partition().clone()),
+                            partition_spec: self
+                                .plan_context
+                                .table_metadata
+                                .partition_spec_by_id(entry.data_file().partition_spec_id)
+                                .cloned(),
                             case_sensitive: self.plan_context.case_sensitive,
                             unified_partition_type: self
                                 .plan_context
@@ -856,9 +863,14 @@ impl IncrementalTableScan {
 
     /// Spawns a concurrent task to stream all manifest entries for a given snapshot.
     /// Returns `(entry_rx, error_rx)`: a channel of manifest entries and a oneshot for any error.
+    ///
+    /// Partition values written under an older schema are widened to the scan schema's
+    /// partition types, as `ManifestFileContext` does for the scanned manifests, so that they
+    /// match the (widened) delete-file partitions in the `DeleteFileIndex`.
     fn spawn_manifest_entry_collection(
         snapshot: SnapshotRef,
         table_metadata: TableMetadataRef,
+        scan_schema: SchemaRef,
         object_cache: Arc<ObjectCache>,
         concurrency_limit: usize,
         runtime: Runtime,
@@ -886,10 +898,34 @@ impl IncrementalTableScan {
                         .try_for_each_concurrent(concurrency_limit, |manifest_file| {
                             let cache = object_cache.clone();
                             let tx = entry_tx.clone();
+                            let table_metadata = table_metadata.clone();
+                            let scan_schema = scan_schema.clone();
                             async move {
                                 let manifest = cache.get_manifest(manifest_file).await?;
+                                let promotion_target = match table_metadata
+                                    .partition_spec_by_id(manifest_file.partition_spec_id)
+                                {
+                                    Some(spec) => {
+                                        let current = spec.partition_type(&scan_schema)?;
+                                        let written =
+                                            spec.partition_type(manifest.metadata().schema())?;
+                                        partition_types_differ(&current, &written)
+                                            .then_some((current, written))
+                                    }
+                                    None => None,
+                                };
                                 for entry in manifest.entries() {
-                                    let _ = tx.clone().send(entry.clone()).await;
+                                    let entry = match promotion_target.as_ref() {
+                                        Some((current, written)) => {
+                                            let mut promoted = entry.as_ref().clone();
+                                            promoted.data_file.partition = promoted
+                                                .data_file
+                                                .promoted_partition(current, written)?;
+                                            Arc::new(promoted)
+                                        }
+                                        None => entry.clone(),
+                                    };
+                                    let _ = tx.clone().send(entry).await;
                                 }
                                 Ok(())
                             }

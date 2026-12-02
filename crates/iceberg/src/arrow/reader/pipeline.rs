@@ -36,8 +36,8 @@ use super::predicate_visitor::residual_for_missing_fields;
 use super::row_lineage::synthesize_row_id_column;
 use super::{
     ArrowFileReader, ArrowReader, ParquetReadOptions, add_fallback_field_ids_to_arrow_schema,
-    apply_name_mapping_to_arrow_schema, coerce_list_layouts, find_leaf_by_field_id,
-    process_record_batch_stream,
+    apply_name_mapping_to_arrow_schema, coerce_list_layouts, coordinated_record_batch_stream,
+    find_leaf_by_field_id, process_record_batch_stream,
 };
 use crate::arrow::build_partition_constant;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
@@ -110,7 +110,7 @@ impl ArrowReader {
             // stream drives the loop, so dropping the scan drops it, together with the opens
             // it has in flight (spawned on the IO runtime, aborting on drop) and the per-file
             // decoding tasks (aborting on drop): a dropped scan stops opening and reading files.
-            let coordination = futures::FutureExt::map(
+            let coordination =
                 tasks.try_for_each_concurrent(concurrency_limit_data_files, move |task| {
                     let task_reader = task_reader.clone();
                     let tx = tx.clone();
@@ -119,8 +119,9 @@ impl ArrowReader {
                     async move {
                         let record_batch_stream = task_reader.process(task).await;
                         // Decoding is the CPU-heavy part: each file's runs on its own task,
-                        // for parallelism across files.
-                        let _ = runtime
+                        // for parallelism across files. A task that fails (e.g. panics)
+                        // fails the scan rather than silently ending that file's batches.
+                        runtime
                             .cpu()
                             .spawn(process_record_batch_stream(
                                 record_batch_stream,
@@ -128,20 +129,10 @@ impl ArrowReader {
                                 "failed to read record batch",
                             ))
                             .abort_on_drop()
-                            .await;
-
-                        Ok(())
+                            .await
                     }
-                }),
-                |result: Result<()>| result.err().map(Err),
-            );
-            // Batches arrive through `rx`; the coordination stream yields nothing but a
-            // failure of the task stream itself. Once the loop is done its senders are
-            // dropped, so `rx` ends after the last batch.
-            Box::pin(futures::stream::select(
-                rx,
-                futures::stream::once(coordination).filter_map(futures::future::ready),
-            )) as ArrowRecordBatchStream
+                });
+            coordinated_record_batch_stream(rx, coordination)
         };
 
         Ok(ScanResult::new(stream, scan_metrics))

@@ -125,6 +125,24 @@ pub trait StreamsInto<R, S = ArrowRecordBatchStream> {
     fn stream(self, reader: R) -> Result<S>;
 }
 
+/// The stream of record batches that per-file tasks send to `rx`, driven by `coordination`,
+/// the loop that starts those tasks.
+///
+/// The returned stream polls the loop itself, so dropping it drops the loop together with the
+/// work in flight (per-file tasks abort on drop). The loop yields no batches, only its own
+/// failure, such as a failed task stream or a per-file task that panicked. Once it finishes
+/// its senders are dropped, so the stream ends after the last batch.
+pub(crate) fn coordinated_record_batch_stream(
+    rx: futures::channel::mpsc::Receiver<Result<RecordBatch>>,
+    coordination: impl Future<Output = Result<()>> + Send + 'static,
+) -> ArrowRecordBatchStream {
+    let coordination = futures::FutureExt::map(coordination, |result| result.err().map(Err));
+    Box::pin(futures::stream::select(
+        rx,
+        futures::stream::once(coordination).filter_map(futures::future::ready),
+    ))
+}
+
 /// Helper function to process a stream of record batches and send through a channel.
 /// Handles the Result<Stream> pattern, so callers don't need to match on the stream result.
 /// This pattern is used in both reader.rs and incremental.rs.

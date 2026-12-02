@@ -88,7 +88,7 @@ pub(crate) struct ManifestEntryContext {
 /// `long`/`double` or to `unknown` once its source column is dropped, i.e. partition
 /// values written with `written` need normalizing before they compare against predicates
 /// bound to the current schema or against delete-file partitions.
-fn partition_types_differ(current: &StructType, written: &StructType) -> bool {
+pub(crate) fn partition_types_differ(current: &StructType, written: &StructType) -> bool {
     current.fields().iter().zip(written.fields()).any(|(c, w)| {
         matches!(
             (
