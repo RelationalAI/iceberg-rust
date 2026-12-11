@@ -2041,6 +2041,16 @@ mod tests {
             ("s3.region".to_string(), "us-east-2".to_string()),
             ("s3.session-token".to_string(), "table-token".to_string()),
             ("table.only".to_string(), "table".to_string()),
+            // The fork tells a refreshable storage factory which table, and which metadata,
+            // the FileIO is for.
+            (
+                "iceberg.internal.table-ident".to_string(),
+                serde_json::to_string(&ident).unwrap(),
+            ),
+            (
+                "iceberg.internal.metadata-location".to_string(),
+                "s3://warehouse/v1.metadata.json".to_string(),
+            ),
         ]);
         assert_eq!(table.file_io().config().props(), &expected);
         config_mock.assert_async().await;
