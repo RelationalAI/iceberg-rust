@@ -3913,8 +3913,8 @@ async fn test_from_snapshot_entries_have_promoted_partitions() {
         .unwrap()
         .entries()
         .iter()
-        .cloned()
         .find(|m| m.content == ManifestContentType::Data)
+        .cloned()
         .unwrap();
     let mut parent_list = ManifestListWriter::v2(
         table
