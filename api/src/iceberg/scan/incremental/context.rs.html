@@ -23,13 +23,13 @@
 <a href=#23 id=23 data-nosnippet>23</a><span class="kw">use </span><span class="kw">crate</span>::Result;
 <a href=#24 id=24 data-nosnippet>24</a><span class="kw">use </span><span class="kw">crate</span>::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 <a href=#25 id=25 data-nosnippet>25</a><span class="kw">use </span><span class="kw">crate</span>::delete_file_index::DeleteFileIndex;
-<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span><span class="kw">crate</span>::io::object_cache::ObjectCache;
-<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span><span class="kw">crate</span>::scan::ExpressionEvaluatorCache;
-<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span><span class="kw">crate</span>::scan::context::{ManifestEntryContext, ManifestEntryFilterFn, ManifestFileContext};
-<a href=#29 id=29 data-nosnippet>29</a><span class="kw">use </span><span class="kw">crate</span>::spec::{
-<a href=#30 id=30 data-nosnippet>30</a>    ManifestContentType, ManifestEntryRef, ManifestFile, NameMapping, SchemaRef, SnapshotRef,
-<a href=#31 id=31 data-nosnippet>31</a>    SortOrderRef, StructType, TableMetadataRef,
-<a href=#32 id=32 data-nosnippet>32</a>};
+<a href=#26 id=26 data-nosnippet>26</a><span class="kw">use </span><span class="kw">crate</span>::scan::ExpressionEvaluatorCache;
+<a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span><span class="kw">crate</span>::scan::context::{ManifestEntryContext, ManifestEntryFilterFn, ManifestFileContext};
+<a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span><span class="kw">crate</span>::spec::{
+<a href=#29 id=29 data-nosnippet>29</a>    ManifestContentType, ManifestEntryRef, ManifestFile, NameMapping, SchemaRef, SnapshotRef,
+<a href=#30 id=30 data-nosnippet>30</a>    SortOrderRef, StructType, TableMetadataRef,
+<a href=#31 id=31 data-nosnippet>31</a>};
+<a href=#32 id=32 data-nosnippet>32</a><span class="kw">use </span><span class="kw">crate</span>::table::Table;
 <a href=#33 id=33 data-nosnippet>33</a>
 <a href=#34 id=34 data-nosnippet>34</a><span class="attr">#[derive(Debug)]
 <a href=#35 id=35 data-nosnippet>35</a></span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">struct </span>IncrementalPlanContext {
@@ -50,8 +50,8 @@
 <a href=#50 id=50 data-nosnippet>50</a>    <span class="doccomment">/// The schema of the snapshot to end the incremental scan at.
 <a href=#51 id=51 data-nosnippet>51</a>    </span><span class="kw">pub </span>to_snapshot_schema: SchemaRef,
 <a href=#52 id=52 data-nosnippet>52</a>
-<a href=#53 id=53 data-nosnippet>53</a>    <span class="doccomment">/// The object cache to use for the scan.
-<a href=#54 id=54 data-nosnippet>54</a>    </span><span class="kw">pub </span>object_cache: Arc&lt;ObjectCache&gt;,
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="doccomment">/// The table being scanned, whose manifest and manifest list readers share its cache.
+<a href=#54 id=54 data-nosnippet>54</a>    </span><span class="kw">pub </span>table: Table,
 <a href=#55 id=55 data-nosnippet>55</a>
 <a href=#56 id=56 data-nosnippet>56</a>    <span class="doccomment">/// The field IDs to scan.
 <a href=#57 id=57 data-nosnippet>57</a>    </span><span class="kw">pub </span>field_ids: Arc&lt;Vec&lt;i32&gt;&gt;,
@@ -95,98 +95,93 @@
 <a href=#95 id=95 data-nosnippet>95</a>            // older snapshots have been expired — their data files appear as EXISTING entries
 <a href=#96 id=96 data-nosnippet>96</a>            // in later manifests and would otherwise be silently dropped.
 <a href=#97 id=97 data-nosnippet>97</a>            </span><span class="kw">let </span>to_snapshot = <span class="self">self</span>.snapshots.first().expect(<span class="string">"snapshots is non-empty"</span>);
-<a href=#98 id=98 data-nosnippet>98</a>            <span class="kw">let </span>manifest_list = <span class="self">self
-<a href=#99 id=99 data-nosnippet>99</a>                </span>.object_cache
-<a href=#100 id=100 data-nosnippet>100</a>                .get_manifest_list(to_snapshot, <span class="kw-2">&amp;</span><span class="self">self</span>.table_metadata)
-<a href=#101 id=101 data-nosnippet>101</a>                .<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#102 id=102 data-nosnippet>102</a>
-<a href=#103 id=103 data-nosnippet>103</a>            <span class="kw">let </span><span class="kw-2">mut </span>delete_manifests = HashSet::&lt;ManifestFile&gt;::new();
-<a href=#104 id=104 data-nosnippet>104</a>            <span class="kw">let </span><span class="kw-2">mut </span>data_manifests = HashSet::&lt;ManifestFile&gt;::new();
-<a href=#105 id=105 data-nosnippet>105</a>            <span class="kw">for </span>entry <span class="kw">in </span>manifest_list.entries() {
-<a href=#106 id=106 data-nosnippet>106</a>                <span class="kw">if </span>entry.content == ManifestContentType::Deletes {
-<a href=#107 id=107 data-nosnippet>107</a>                    delete_manifests.insert(entry.clone());
-<a href=#108 id=108 data-nosnippet>108</a>                } <span class="kw">else </span>{
-<a href=#109 id=109 data-nosnippet>109</a>                    data_manifests.insert(entry.clone());
-<a href=#110 id=110 data-nosnippet>110</a>                }
-<a href=#111 id=111 data-nosnippet>111</a>            }
-<a href=#112 id=112 data-nosnippet>112</a>
-<a href=#113 id=113 data-nosnippet>113</a>            <span class="comment">// No entry-level filtering: include entries from expired snapshots too.
-<a href=#114 id=114 data-nosnippet>114</a>            </span>(
-<a href=#115 id=115 data-nosnippet>115</a>                delete_manifests,
-<a href=#116 id=116 data-nosnippet>116</a>                data_manifests,
-<a href=#117 id=117 data-nosnippet>117</a>                None::&lt;Arc&lt;ManifestEntryFilterFn&gt;&gt;,
-<a href=#118 id=118 data-nosnippet>118</a>            )
-<a href=#119 id=119 data-nosnippet>119</a>        } <span class="kw">else </span>{
-<a href=#120 id=120 data-nosnippet>120</a>            <span class="comment">// Collect all snapshot IDs (all operation types are supported)
-<a href=#121 id=121 data-nosnippet>121</a>            </span><span class="kw">let </span>snapshot_ids: HashSet&lt;i64&gt; =
-<a href=#122 id=122 data-nosnippet>122</a>                <span class="self">self</span>.snapshots.iter().map(|s| s.snapshot_id()).collect();
+<a href=#98 id=98 data-nosnippet>98</a>            <span class="kw">let </span>manifest_list = <span class="self">self</span>.table.manifest_list_reader(to_snapshot).load().<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#99 id=99 data-nosnippet>99</a>
+<a href=#100 id=100 data-nosnippet>100</a>            <span class="kw">let </span><span class="kw-2">mut </span>delete_manifests = HashSet::&lt;ManifestFile&gt;::new();
+<a href=#101 id=101 data-nosnippet>101</a>            <span class="kw">let </span><span class="kw-2">mut </span>data_manifests = HashSet::&lt;ManifestFile&gt;::new();
+<a href=#102 id=102 data-nosnippet>102</a>            <span class="kw">for </span>entry <span class="kw">in </span>manifest_list.entries() {
+<a href=#103 id=103 data-nosnippet>103</a>                <span class="kw">if </span>entry.content == ManifestContentType::Deletes {
+<a href=#104 id=104 data-nosnippet>104</a>                    delete_manifests.insert(entry.clone());
+<a href=#105 id=105 data-nosnippet>105</a>                } <span class="kw">else </span>{
+<a href=#106 id=106 data-nosnippet>106</a>                    data_manifests.insert(entry.clone());
+<a href=#107 id=107 data-nosnippet>107</a>                }
+<a href=#108 id=108 data-nosnippet>108</a>            }
+<a href=#109 id=109 data-nosnippet>109</a>
+<a href=#110 id=110 data-nosnippet>110</a>            <span class="comment">// No entry-level filtering: include entries from expired snapshots too.
+<a href=#111 id=111 data-nosnippet>111</a>            </span>(
+<a href=#112 id=112 data-nosnippet>112</a>                delete_manifests,
+<a href=#113 id=113 data-nosnippet>113</a>                data_manifests,
+<a href=#114 id=114 data-nosnippet>114</a>                None::&lt;Arc&lt;ManifestEntryFilterFn&gt;&gt;,
+<a href=#115 id=115 data-nosnippet>115</a>            )
+<a href=#116 id=116 data-nosnippet>116</a>        } <span class="kw">else </span>{
+<a href=#117 id=117 data-nosnippet>117</a>            <span class="comment">// Collect all snapshot IDs (all operation types are supported)
+<a href=#118 id=118 data-nosnippet>118</a>            </span><span class="kw">let </span>snapshot_ids: HashSet&lt;i64&gt; =
+<a href=#119 id=119 data-nosnippet>119</a>                <span class="self">self</span>.snapshots.iter().map(|s| s.snapshot_id()).collect();
+<a href=#120 id=120 data-nosnippet>120</a>
+<a href=#121 id=121 data-nosnippet>121</a>            <span class="kw">let </span><span class="kw-2">mut </span>delete_manifests = HashSet::&lt;ManifestFile&gt;::new();
+<a href=#122 id=122 data-nosnippet>122</a>            <span class="kw">let </span><span class="kw-2">mut </span>data_manifests = HashSet::&lt;ManifestFile&gt;::new();
 <a href=#123 id=123 data-nosnippet>123</a>
-<a href=#124 id=124 data-nosnippet>124</a>            <span class="kw">let </span><span class="kw-2">mut </span>delete_manifests = HashSet::&lt;ManifestFile&gt;::new();
-<a href=#125 id=125 data-nosnippet>125</a>            <span class="kw">let </span><span class="kw-2">mut </span>data_manifests = HashSet::&lt;ManifestFile&gt;::new();
-<a href=#126 id=126 data-nosnippet>126</a>
-<a href=#127 id=127 data-nosnippet>127</a>            <span class="kw">for </span>snapshot <span class="kw">in </span><span class="self">self</span>.snapshots.iter() {
-<a href=#128 id=128 data-nosnippet>128</a>                <span class="kw">let </span>manifest_list = <span class="self">self
-<a href=#129 id=129 data-nosnippet>129</a>                    </span>.object_cache
-<a href=#130 id=130 data-nosnippet>130</a>                    .get_manifest_list(snapshot, <span class="kw-2">&amp;</span><span class="self">self</span>.table_metadata)
-<a href=#131 id=131 data-nosnippet>131</a>                    .<span class="kw">await</span><span class="question-mark">?</span>;
-<a href=#132 id=132 data-nosnippet>132</a>                <span class="kw">for </span>entry <span class="kw">in </span>manifest_list.entries() {
-<a href=#133 id=133 data-nosnippet>133</a>                    <span class="kw">if </span>!snapshot_ids.contains(<span class="kw-2">&amp;</span>entry.added_snapshot_id) {
-<a href=#134 id=134 data-nosnippet>134</a>                        <span class="kw">continue</span>;
-<a href=#135 id=135 data-nosnippet>135</a>                    }
-<a href=#136 id=136 data-nosnippet>136</a>                    <span class="kw">if </span>entry.content == ManifestContentType::Deletes {
-<a href=#137 id=137 data-nosnippet>137</a>                        delete_manifests.insert(entry.clone());
-<a href=#138 id=138 data-nosnippet>138</a>                    } <span class="kw">else </span>{
-<a href=#139 id=139 data-nosnippet>139</a>                        data_manifests.insert(entry.clone());
-<a href=#140 id=140 data-nosnippet>140</a>                    }
-<a href=#141 id=141 data-nosnippet>141</a>                }
-<a href=#142 id=142 data-nosnippet>142</a>            }
-<a href=#143 id=143 data-nosnippet>143</a>
-<a href=#144 id=144 data-nosnippet>144</a>            <span class="kw">let </span>filter_fn: <span class="prelude-ty">Option</span>&lt;Arc&lt;ManifestEntryFilterFn&gt;&gt; =
-<a href=#145 id=145 data-nosnippet>145</a>                <span class="prelude-val">Some</span>(Arc::new(<span class="kw">move </span>|entry: <span class="kw-2">&amp;</span>ManifestEntryRef| {
-<a href=#146 id=146 data-nosnippet>146</a>                    entry
-<a href=#147 id=147 data-nosnippet>147</a>                        .snapshot_id()
-<a href=#148 id=148 data-nosnippet>148</a>                        .map(|id| snapshot_ids.contains(<span class="kw-2">&amp;</span>id))
-<a href=#149 id=149 data-nosnippet>149</a>                        .unwrap_or(<span class="bool-val">true</span>) <span class="comment">// Include entries without `snapshot_id`.
-<a href=#150 id=150 data-nosnippet>150</a>                </span>}));
-<a href=#151 id=151 data-nosnippet>151</a>
-<a href=#152 id=152 data-nosnippet>152</a>            (delete_manifests, data_manifests, filter_fn)
-<a href=#153 id=153 data-nosnippet>153</a>        };
-<a href=#154 id=154 data-nosnippet>154</a>
-<a href=#155 id=155 data-nosnippet>155</a>        <span class="kw">let </span><span class="kw-2">mut </span>mfcs = <span class="macro">vec!</span>[];
-<a href=#156 id=156 data-nosnippet>156</a>        <span class="comment">// Process delete manifests first, then data manifests
-<a href=#157 id=157 data-nosnippet>157</a>        </span><span class="kw">for </span>manifest_file <span class="kw">in </span>delete_manifests.into_iter().chain(data_manifests) {
-<a href=#158 id=158 data-nosnippet>158</a>            <span class="kw">let </span>tx = <span class="kw">if </span>manifest_file.content == ManifestContentType::Deletes {
-<a href=#159 id=159 data-nosnippet>159</a>                delete_file_tx.clone()
-<a href=#160 id=160 data-nosnippet>160</a>            } <span class="kw">else </span>{
-<a href=#161 id=161 data-nosnippet>161</a>                tx_data.clone()
-<a href=#162 id=162 data-nosnippet>162</a>            };
-<a href=#163 id=163 data-nosnippet>163</a>
-<a href=#164 id=164 data-nosnippet>164</a>            <span class="kw">let </span>mfc = ManifestFileContext {
-<a href=#165 id=165 data-nosnippet>165</a>                manifest_file: manifest_file.clone(),
-<a href=#166 id=166 data-nosnippet>166</a>                bound_predicates: <span class="prelude-val">None</span>,
-<a href=#167 id=167 data-nosnippet>167</a>                sender: tx,
-<a href=#168 id=168 data-nosnippet>168</a>                object_cache: <span class="self">self</span>.object_cache.clone(),
-<a href=#169 id=169 data-nosnippet>169</a>                snapshot_schema: <span class="self">self</span>.to_snapshot_schema.clone(),
-<a href=#170 id=170 data-nosnippet>170</a>                field_ids: <span class="self">self</span>.field_ids.clone(),
-<a href=#171 id=171 data-nosnippet>171</a>                expression_evaluator_cache: <span class="self">self</span>.expression_evaluator_cache.clone(),
-<a href=#172 id=172 data-nosnippet>172</a>                delete_file_index: delete_file_idx.clone(),
-<a href=#173 id=173 data-nosnippet>173</a>                name_mapping: <span class="self">self</span>.name_mapping.clone(),
-<a href=#174 id=174 data-nosnippet>174</a>                case_sensitive: <span class="self">self</span>.case_sensitive,
-<a href=#175 id=175 data-nosnippet>175</a>                partition_spec: <span class="self">self
-<a href=#176 id=176 data-nosnippet>176</a>                    </span>.table_metadata
-<a href=#177 id=177 data-nosnippet>177</a>                    .partition_spec_by_id(manifest_file.partition_spec_id)
-<a href=#178 id=178 data-nosnippet>178</a>                    .cloned(),
-<a href=#179 id=179 data-nosnippet>179</a>                unified_partition_type: <span class="self">self</span>.unified_partition_type.clone(),
-<a href=#180 id=180 data-nosnippet>180</a>                sort_orders: <span class="self">self</span>.sort_orders.clone(),
-<a href=#181 id=181 data-nosnippet>181</a>                filter_fn: filter_fn.clone(),
-<a href=#182 id=182 data-nosnippet>182</a>                column_stats_columns: <span class="prelude-val">None</span>,
-<a href=#183 id=183 data-nosnippet>183</a>                include_deleted_entries: <span class="bool-val">true</span>,
-<a href=#184 id=184 data-nosnippet>184</a>            };
-<a href=#185 id=185 data-nosnippet>185</a>
-<a href=#186 id=186 data-nosnippet>186</a>            mfcs.push(<span class="prelude-val">Ok</span>(mfc));
-<a href=#187 id=187 data-nosnippet>187</a>        }
-<a href=#188 id=188 data-nosnippet>188</a>
-<a href=#189 id=189 data-nosnippet>189</a>        <span class="prelude-val">Ok</span>(Box::new(mfcs.into_iter()))
-<a href=#190 id=190 data-nosnippet>190</a>    }
-<a href=#191 id=191 data-nosnippet>191</a>}
+<a href=#124 id=124 data-nosnippet>124</a>            <span class="kw">for </span>snapshot <span class="kw">in </span><span class="self">self</span>.snapshots.iter() {
+<a href=#125 id=125 data-nosnippet>125</a>                <span class="kw">let </span>manifest_list = <span class="self">self</span>.table.manifest_list_reader(snapshot).load().<span class="kw">await</span><span class="question-mark">?</span>;
+<a href=#126 id=126 data-nosnippet>126</a>                <span class="kw">for </span>entry <span class="kw">in </span>manifest_list.entries() {
+<a href=#127 id=127 data-nosnippet>127</a>                    <span class="kw">if </span>!snapshot_ids.contains(<span class="kw-2">&amp;</span>entry.added_snapshot_id) {
+<a href=#128 id=128 data-nosnippet>128</a>                        <span class="kw">continue</span>;
+<a href=#129 id=129 data-nosnippet>129</a>                    }
+<a href=#130 id=130 data-nosnippet>130</a>                    <span class="kw">if </span>entry.content == ManifestContentType::Deletes {
+<a href=#131 id=131 data-nosnippet>131</a>                        delete_manifests.insert(entry.clone());
+<a href=#132 id=132 data-nosnippet>132</a>                    } <span class="kw">else </span>{
+<a href=#133 id=133 data-nosnippet>133</a>                        data_manifests.insert(entry.clone());
+<a href=#134 id=134 data-nosnippet>134</a>                    }
+<a href=#135 id=135 data-nosnippet>135</a>                }
+<a href=#136 id=136 data-nosnippet>136</a>            }
+<a href=#137 id=137 data-nosnippet>137</a>
+<a href=#138 id=138 data-nosnippet>138</a>            <span class="kw">let </span>filter_fn: <span class="prelude-ty">Option</span>&lt;Arc&lt;ManifestEntryFilterFn&gt;&gt; =
+<a href=#139 id=139 data-nosnippet>139</a>                <span class="prelude-val">Some</span>(Arc::new(<span class="kw">move </span>|entry: <span class="kw-2">&amp;</span>ManifestEntryRef| {
+<a href=#140 id=140 data-nosnippet>140</a>                    entry
+<a href=#141 id=141 data-nosnippet>141</a>                        .snapshot_id()
+<a href=#142 id=142 data-nosnippet>142</a>                        .map(|id| snapshot_ids.contains(<span class="kw-2">&amp;</span>id))
+<a href=#143 id=143 data-nosnippet>143</a>                        .unwrap_or(<span class="bool-val">true</span>) <span class="comment">// Include entries without `snapshot_id`.
+<a href=#144 id=144 data-nosnippet>144</a>                </span>}));
+<a href=#145 id=145 data-nosnippet>145</a>
+<a href=#146 id=146 data-nosnippet>146</a>            (delete_manifests, data_manifests, filter_fn)
+<a href=#147 id=147 data-nosnippet>147</a>        };
+<a href=#148 id=148 data-nosnippet>148</a>
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="kw">let </span><span class="kw-2">mut </span>mfcs = <span class="macro">vec!</span>[];
+<a href=#150 id=150 data-nosnippet>150</a>        <span class="kw">let </span>manifest_reader = Arc::new(<span class="self">self</span>.table.manifest_reader());
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="comment">// Process delete manifests first, then data manifests
+<a href=#152 id=152 data-nosnippet>152</a>        </span><span class="kw">for </span>manifest_file <span class="kw">in </span>delete_manifests.into_iter().chain(data_manifests) {
+<a href=#153 id=153 data-nosnippet>153</a>            <span class="kw">let </span>tx = <span class="kw">if </span>manifest_file.content == ManifestContentType::Deletes {
+<a href=#154 id=154 data-nosnippet>154</a>                delete_file_tx.clone()
+<a href=#155 id=155 data-nosnippet>155</a>            } <span class="kw">else </span>{
+<a href=#156 id=156 data-nosnippet>156</a>                tx_data.clone()
+<a href=#157 id=157 data-nosnippet>157</a>            };
+<a href=#158 id=158 data-nosnippet>158</a>
+<a href=#159 id=159 data-nosnippet>159</a>            <span class="kw">let </span>mfc = ManifestFileContext {
+<a href=#160 id=160 data-nosnippet>160</a>                manifest_file: manifest_file.clone(),
+<a href=#161 id=161 data-nosnippet>161</a>                bound_predicates: <span class="prelude-val">None</span>,
+<a href=#162 id=162 data-nosnippet>162</a>                sender: tx,
+<a href=#163 id=163 data-nosnippet>163</a>                manifest_reader: manifest_reader.clone(),
+<a href=#164 id=164 data-nosnippet>164</a>                snapshot_schema: <span class="self">self</span>.to_snapshot_schema.clone(),
+<a href=#165 id=165 data-nosnippet>165</a>                field_ids: <span class="self">self</span>.field_ids.clone(),
+<a href=#166 id=166 data-nosnippet>166</a>                expression_evaluator_cache: <span class="self">self</span>.expression_evaluator_cache.clone(),
+<a href=#167 id=167 data-nosnippet>167</a>                delete_file_index: delete_file_idx.clone(),
+<a href=#168 id=168 data-nosnippet>168</a>                name_mapping: <span class="self">self</span>.name_mapping.clone(),
+<a href=#169 id=169 data-nosnippet>169</a>                case_sensitive: <span class="self">self</span>.case_sensitive,
+<a href=#170 id=170 data-nosnippet>170</a>                partition_spec: <span class="self">self
+<a href=#171 id=171 data-nosnippet>171</a>                    </span>.table_metadata
+<a href=#172 id=172 data-nosnippet>172</a>                    .partition_spec_by_id(manifest_file.partition_spec_id)
+<a href=#173 id=173 data-nosnippet>173</a>                    .cloned(),
+<a href=#174 id=174 data-nosnippet>174</a>                unified_partition_type: <span class="self">self</span>.unified_partition_type.clone(),
+<a href=#175 id=175 data-nosnippet>175</a>                sort_orders: <span class="self">self</span>.sort_orders.clone(),
+<a href=#176 id=176 data-nosnippet>176</a>                filter_fn: filter_fn.clone(),
+<a href=#177 id=177 data-nosnippet>177</a>                column_stats_columns: <span class="prelude-val">None</span>,
+<a href=#178 id=178 data-nosnippet>178</a>                include_deleted_entries: <span class="bool-val">true</span>,
+<a href=#179 id=179 data-nosnippet>179</a>            };
+<a href=#180 id=180 data-nosnippet>180</a>
+<a href=#181 id=181 data-nosnippet>181</a>            mfcs.push(<span class="prelude-val">Ok</span>(mfc));
+<a href=#182 id=182 data-nosnippet>182</a>        }
+<a href=#183 id=183 data-nosnippet>183</a>
+<a href=#184 id=184 data-nosnippet>184</a>        <span class="prelude-val">Ok</span>(Box::new(mfcs.into_iter()))
+<a href=#185 id=185 data-nosnippet>185</a>    }
+<a href=#186 id=186 data-nosnippet>186</a>}
 </code></pre></div></section></main></body></html>
