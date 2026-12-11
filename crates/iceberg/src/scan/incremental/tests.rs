@@ -3911,9 +3911,10 @@ async fn test_from_snapshot_entries_have_promoted_partitions() {
         .load()
         .await
         .unwrap()
-        .consume_entries()
-        .into_iter()
+        .entries()
+        .iter()
         .find(|m| m.content == ManifestContentType::Data)
+        .cloned()
         .unwrap();
     let mut parent_list = ManifestListWriter::v2(
         table
@@ -3934,9 +3935,8 @@ async fn test_from_snapshot_entries_have_promoted_partitions() {
 
     let (entries, mut errors) = IncrementalTableScan::spawn_manifest_entry_collection(
         parent.clone(),
-        metadata.clone(),
+        table.clone(),
         current.schema(&metadata).unwrap(),
-        table.object_cache(),
         1,
         test_runtime(),
     );

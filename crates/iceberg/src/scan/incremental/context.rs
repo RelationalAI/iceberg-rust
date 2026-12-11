@@ -23,13 +23,13 @@ use futures::channel::mpsc::Sender;
 use crate::Result;
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 use crate::delete_file_index::DeleteFileIndex;
-use crate::io::object_cache::ObjectCache;
 use crate::scan::ExpressionEvaluatorCache;
 use crate::scan::context::{ManifestEntryContext, ManifestEntryFilterFn, ManifestFileContext};
 use crate::spec::{
     ManifestContentType, ManifestEntryRef, ManifestFile, NameMapping, SchemaRef, SnapshotRef,
     SortOrderRef, StructType, TableMetadataRef,
 };
+use crate::table::Table;
 
 #[derive(Debug)]
 pub(crate) struct IncrementalPlanContext {
@@ -50,8 +50,8 @@ pub(crate) struct IncrementalPlanContext {
     /// The schema of the snapshot to end the incremental scan at.
     pub to_snapshot_schema: SchemaRef,
 
-    /// The object cache to use for the scan.
-    pub object_cache: Arc<ObjectCache>,
+    /// The table being scanned, whose manifest and manifest list readers share its cache.
+    pub table: Table,
 
     /// The field IDs to scan.
     pub field_ids: Arc<Vec<i32>>,
@@ -95,10 +95,7 @@ impl IncrementalPlanContext {
             // older snapshots have been expired — their data files appear as EXISTING entries
             // in later manifests and would otherwise be silently dropped.
             let to_snapshot = self.snapshots.first().expect("snapshots is non-empty");
-            let manifest_list = self
-                .object_cache
-                .get_manifest_list(to_snapshot, &self.table_metadata)
-                .await?;
+            let manifest_list = self.table.manifest_list_reader(to_snapshot).load().await?;
 
             let mut delete_manifests = HashSet::<ManifestFile>::new();
             let mut data_manifests = HashSet::<ManifestFile>::new();
@@ -125,10 +122,7 @@ impl IncrementalPlanContext {
             let mut data_manifests = HashSet::<ManifestFile>::new();
 
             for snapshot in self.snapshots.iter() {
-                let manifest_list = self
-                    .object_cache
-                    .get_manifest_list(snapshot, &self.table_metadata)
-                    .await?;
+                let manifest_list = self.table.manifest_list_reader(snapshot).load().await?;
                 for entry in manifest_list.entries() {
                     if !snapshot_ids.contains(&entry.added_snapshot_id) {
                         continue;
@@ -153,6 +147,7 @@ impl IncrementalPlanContext {
         };
 
         let mut mfcs = vec![];
+        let manifest_reader = Arc::new(self.table.manifest_reader());
         // Process delete manifests first, then data manifests
         for manifest_file in delete_manifests.into_iter().chain(data_manifests) {
             let tx = if manifest_file.content == ManifestContentType::Deletes {
@@ -165,7 +160,7 @@ impl IncrementalPlanContext {
                 manifest_file: manifest_file.clone(),
                 bound_predicates: None,
                 sender: tx,
-                object_cache: self.object_cache.clone(),
+                manifest_reader: manifest_reader.clone(),
                 snapshot_schema: self.to_snapshot_schema.clone(),
                 field_ids: self.field_ids.clone(),
                 expression_evaluator_cache: self.expression_evaluator_cache.clone(),

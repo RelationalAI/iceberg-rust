@@ -23,15 +23,14 @@ use futures::{SinkExt, TryFutureExt};
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::{Bind, BoundPredicate, Predicate};
-use crate::io::object_cache::ObjectCache;
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
     FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
 };
 use crate::spec::{
-    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, NameMapping,
-    PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef, SortOrderRef, StructType,
-    TableMetadataRef,
+    ManifestContentType, ManifestEntryRef, ManifestFile, ManifestList, ManifestListReader,
+    ManifestReader, NameMapping, PartitionSpecRef, PrimitiveType, SchemaRef, SnapshotRef,
+    SortOrderRef, StructType, TableMetadataRef,
 };
 use crate::{Error, ErrorKind, Result};
 
@@ -46,7 +45,7 @@ pub(crate) struct ManifestFileContext {
 
     pub(crate) field_ids: Arc<Vec<i32>>,
     pub(crate) bound_predicates: Option<Arc<BoundPredicates>>,
-    pub(crate) object_cache: Arc<ObjectCache>,
+    pub(crate) manifest_reader: Arc<ManifestReader>,
     pub(crate) snapshot_schema: SchemaRef,
     pub(crate) expression_evaluator_cache: Arc<ExpressionEvaluatorCache>,
     pub(crate) delete_file_index: DeleteFileIndex,
@@ -110,7 +109,7 @@ impl ManifestFileContext {
     /// Fetches the manifest and streams its live entries to the context's channel.
     pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
         let ManifestFileContext {
-            object_cache,
+            manifest_reader,
             manifest_file,
             bound_predicates,
             snapshot_schema,
@@ -130,7 +129,7 @@ impl ManifestFileContext {
 
         let filter_fn = filter_fn.unwrap_or_else(|| Arc::new(|_| true));
 
-        let manifest = object_cache.get_manifest(&manifest_file).await?;
+        let manifest = manifest_reader.read(&manifest_file).await?;
 
         // A manifest written under an older schema stores partition values in that
         // schema's (narrower) types. When the current partition type widens the one the
@@ -275,7 +274,8 @@ pub(crate) struct PlanContext {
     pub case_sensitive: bool,
     pub predicate: Option<Arc<Predicate>>,
     pub snapshot_bound_predicate: Option<Arc<BoundPredicate>>,
-    pub object_cache: Arc<ObjectCache>,
+    pub manifest_list_reader: ManifestListReader,
+    pub manifest_reader: Arc<ManifestReader>,
     pub field_ids: Arc<Vec<i32>>,
     pub name_mapping: Option<Arc<NameMapping>>,
 
@@ -296,10 +296,7 @@ pub(crate) struct PlanContext {
 
 impl PlanContext {
     pub(crate) async fn get_manifest_list(&self) -> Result<Arc<ManifestList>> {
-        self.object_cache
-            .as_ref()
-            .get_manifest_list(&self.snapshot, &self.table_metadata)
-            .await
+        self.manifest_list_reader.load().await
     }
 
     /// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
@@ -419,7 +416,7 @@ impl PlanContext {
             manifest_file: manifest_file.clone(),
             bound_predicates,
             sender,
-            object_cache: self.object_cache.clone(),
+            manifest_reader: self.manifest_reader.clone(),
             snapshot_schema: self.snapshot_schema.clone(),
             field_ids: self.field_ids.clone(),
             expression_evaluator_cache: self.expression_evaluator_cache.clone(),
