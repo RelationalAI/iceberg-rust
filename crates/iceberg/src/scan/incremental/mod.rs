@@ -29,7 +29,6 @@ use crate::arrow::{
 };
 use crate::delete_file_index::DeleteFileIndex;
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
 use crate::metadata_columns::{
     RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, RESERVED_FIELD_ID_PARTITION,
     get_metadata_field_id, is_metadata_column_name,
@@ -424,7 +423,7 @@ impl<'a> IncrementalTableScanBuilder<'a> {
             from_snapshot_id: self.from_snapshot_id,
             table_metadata: self.table.metadata_ref(),
             to_snapshot_schema: schema,
-            object_cache: self.table.object_cache().clone(),
+            table: self.table.clone(),
             field_ids: Arc::new(field_ids),
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             caching_delete_file_loader: CachingDeleteFileLoader::new(
@@ -586,9 +585,8 @@ impl IncrementalTableScan {
         {
             Some(Self::spawn_manifest_entry_collection(
                 self.plan_context.from_snapshot.clone(),
-                self.plan_context.table_metadata.clone(),
+                self.plan_context.table.clone(),
                 self.plan_context.to_snapshot_schema.clone(),
-                self.plan_context.object_cache.clone(),
                 concurrency_limit_manifest_files,
                 rt.clone(),
             ))
@@ -869,9 +867,8 @@ impl IncrementalTableScan {
     /// match the (widened) delete-file partitions in the `DeleteFileIndex`.
     fn spawn_manifest_entry_collection(
         snapshot: SnapshotRef,
-        table_metadata: TableMetadataRef,
+        table: Table,
         scan_schema: SchemaRef,
-        object_cache: Arc<ObjectCache>,
         concurrency_limit: usize,
         runtime: Runtime,
     ) -> (
@@ -882,10 +879,9 @@ impl IncrementalTableScan {
         let (error_tx, error_rx) = futures::channel::oneshot::channel();
         runtime.io().spawn({
             async move {
-                let manifest_list = match object_cache
-                    .get_manifest_list(&snapshot, &table_metadata)
-                    .await
-                {
+                let table_metadata = table.metadata_ref();
+                let manifest_reader = Arc::new(table.manifest_reader());
+                let manifest_list = match table.manifest_list_reader(&snapshot).load().await {
                     Ok(list) => list,
                     Err(e) => {
                         let _ = error_tx.send(e);
@@ -896,12 +892,12 @@ impl IncrementalTableScan {
                 let result: Result<()> =
                     futures::stream::iter(manifest_list.entries().iter().map(Ok))
                         .try_for_each_concurrent(concurrency_limit, |manifest_file| {
-                            let cache = object_cache.clone();
+                            let manifest_reader = manifest_reader.clone();
                             let tx = entry_tx.clone();
                             let table_metadata = table_metadata.clone();
                             let scan_schema = scan_schema.clone();
                             async move {
-                                let manifest = cache.get_manifest(manifest_file).await?;
+                                let manifest = manifest_reader.read(manifest_file).await?;
                                 let promotion_target = match table_metadata
                                     .partition_spec_by_id(manifest_file.partition_spec_id)
                                 {
@@ -988,6 +984,7 @@ impl IncrementalTableScan {
             .send(DeleteFileContext {
                 manifest_entry: manifest_entry_context.manifest_entry.clone(),
                 partition_spec_id: manifest_entry_context.partition_spec_id,
+                partition_spec: manifest_entry_context.partition_spec.clone(),
             })
             .await?;
         Ok(())

@@ -27,10 +27,10 @@ use crate::spec::{
 };
 use crate::table::Table;
 use crate::transaction::action::CommitStatus;
-use crate::transaction::snapshot::simple::{validated_added_data_files, write_added_manifest};
+use crate::transaction::snapshot::simple::validated_added_data_files;
 use crate::transaction::snapshot::{
     SnapshotCommitInput, generate_snapshot_id, manifest_list_path, manifest_path,
-    validate_files_not_live, write_snapshot_commit,
+    validate_files_not_live, write_added_manifest, write_snapshot_commit,
 };
 use crate::transaction::{ActionCommit, Transaction, TransactionAction};
 use crate::{Error, ErrorKind, TableRequirement};
@@ -224,8 +224,9 @@ impl TransactionAction for OverwriteAction {
                     table,
                     path,
                     snapshot_id,
-                    group.partition_spec,
-                    &group.data_files,
+                    ManifestContentType::Data,
+                    group.partition_spec.spec_id(),
+                    group.data_files.iter().copied(),
                 )
                 .await?,
             );
@@ -242,6 +243,8 @@ impl TransactionAction for OverwriteAction {
             properties: self.snapshot_properties.clone(),
             added_files: &self.added_data_files,
             removed_files: &removed_files,
+            // Overwrite removes data files only.
+            removed_delete_files: &[],
             manifests,
             // The added and removed files are exact, so the summary's computed counts are
             // already correct: never replace them with "everything in the previous snapshot
