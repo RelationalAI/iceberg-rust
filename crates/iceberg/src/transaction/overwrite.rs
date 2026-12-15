@@ -119,8 +119,10 @@ impl OverwriteAction {
     /// partition spec id, sort order id, ...) is added alongside the derived ones. Calling
     /// this more than once accumulates requirements rather than replacing the whole set.
     ///
-    /// Supplied requirements are not checked against the in-memory table, only by the catalog,
-    /// and they take precedence over any requirement another action in the same transaction
+    /// Supplied requirements are not checked against the in-memory table, only against the
+    /// catalog's: after the catalog rejects a commit, [`Transaction::commit`] checks them
+    /// against the table it loads before each retry, and stops once one no longer holds, since
+    /// no retry could satisfy it. They take precedence over any requirement another action in the same transaction
     /// derives for the same value.
     pub fn assert_requirements(
         mut self,
