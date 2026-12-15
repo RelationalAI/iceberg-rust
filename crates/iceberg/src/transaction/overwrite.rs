@@ -120,9 +120,9 @@ impl OverwriteAction {
     /// this more than once accumulates requirements rather than replacing the whole set.
     ///
     /// Supplied requirements are not checked against the in-memory table, only against the
-    /// catalog's: [`Transaction::commit`] checks them against the table it loads before each
-    /// try, and fails without retrying once one no longer holds, since no retry could satisfy
-    /// it. They take precedence over any requirement another action in the same transaction
+    /// catalog's: after the catalog rejects a commit, [`Transaction::commit`] checks them
+    /// against the table it loads before each retry, and stops once one no longer holds, since
+    /// no retry could satisfy it. They take precedence over any requirement another action in the same transaction
     /// derives for the same value.
     pub fn assert_requirements(
         mut self,
