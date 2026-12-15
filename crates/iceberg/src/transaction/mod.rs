@@ -302,6 +302,20 @@ impl Transaction {
             )?;
         }
 
+        // A pinned requirement holds the catalog to a fixed value, so re-applying the actions
+        // to a newer base, as a retry does, can't satisfy it once it fails. Check it against
+        // the table just loaded from the catalog, not the in-memory base it may deliberately
+        // differ from, and fail without retrying if it no longer holds.
+        for requirement in &pinned_requirements {
+            requirement.check(Some(refreshed.metadata())).map_err(|e| {
+                Error::new(
+                    ErrorKind::CatalogCommitConflicts,
+                    format!("A pinned requirement no longer holds: {}", e.message()),
+                )
+                .with_retryable(false)
+            })?;
+        }
+
         let table_commit = TableCommit::builder()
             .ident(self.table.identifier().to_owned())
             .updates(existing_updates)
@@ -332,9 +346,9 @@ mod tests {
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, NullOrder, PartitionSpec,
-        PrimitiveType, SortDirection, SortField, Struct, TableMetadata, TableProperties, Transform,
-        Type,
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH, NullOrder,
+        PartitionSpec, PrimitiveType, SortDirection, SortField, Struct, TableMetadata,
+        TableProperties, Transform, Type,
     };
     use crate::table::{StaticTable, Table};
     use crate::test_utils::{make_encrypted_table, test_runtime};
@@ -655,6 +669,81 @@ mod tests {
             assert_eq!(err.message(), "Commit conflict");
             assert!(err.retryable(), "Error should be retryable");
         }
+    }
+
+    /// A transaction overwriting `table` that pins `main` at `snapshot_id`.
+    fn create_pinned_overwrite(table: &Table, snapshot_id: Option<i64>) -> Transaction {
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/pinned.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(10)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(1))]))
+            .build()
+            .unwrap();
+        let tx = Transaction::new(table);
+        tx.overwrite()
+            .add_data_files(vec![data_file])
+            .assert_requirements(vec![TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id,
+            }])
+            .apply(tx)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_commit_pinned_requirement_failing_on_load_is_not_retried() {
+        let table = make_v2_minimal_table();
+        let stale_pin = table
+            .metadata()
+            .current_snapshot_id()
+            .map_or(1, |id| id + 1);
+        let tx = create_pinned_overwrite(&table, Some(stale_pin));
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .times(1)
+            .returning_st(|_| Box::pin(async move { Ok(make_v2_minimal_table()) }));
+        mock_catalog.expect_update_table().times(0);
+
+        let err = tx.commit(&mock_catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(!err.retryable());
+    }
+
+    #[tokio::test]
+    async fn test_commit_retries_a_conflict_while_pinned_requirements_hold() {
+        let table = make_v2_minimal_table();
+        let pin = table.metadata().current_snapshot_id();
+        let tx = create_pinned_overwrite(&table, pin);
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .times(2)
+            .returning_st(|_| Box::pin(async move { Ok(make_v2_minimal_table()) }));
+        let attempts = AtomicU32::new(0);
+        mock_catalog
+            .expect_update_table()
+            .times(2)
+            .returning_st(move |_| {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::pin(async move {
+                        Err(
+                            Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict")
+                                .with_retryable(true),
+                        )
+                    })
+                } else {
+                    Box::pin(async move { UpdateTableResult::from_table(&make_v2_minimal_table()) })
+                }
+            });
+
+        assert!(tx.commit(&mock_catalog).await.is_ok());
     }
 
     #[test]
