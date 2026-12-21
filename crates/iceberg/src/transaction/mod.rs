@@ -65,7 +65,6 @@ mod update_statistics;
 mod upgrade_format_version;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
@@ -250,10 +249,10 @@ impl Transaction {
 
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
-        let tried = AtomicBool::new(false);
+        let mut tried = false;
 
         (|mut tx: Transaction| {
-            let retrying = tried.swap(true, Ordering::Relaxed);
+            let retrying = std::mem::replace(&mut tried, true);
             async move {
                 let result = tx.do_commit(catalog, retrying).await;
                 (tx, result)
@@ -734,6 +733,7 @@ mod tests {
         let err = tx.commit(&mock_catalog).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
         assert!(!err.retryable());
+        assert!(err.message().contains("pinned requirement no longer holds"));
     }
 
     #[tokio::test]
