@@ -122,7 +122,8 @@ impl OverwriteAction {
     /// Supplied requirements are not checked against the in-memory table, only against the
     /// catalog's: the catalog checks them on every try, and once it has answered with a
     /// commit conflict, [`Transaction::commit`] checks them before each retry against the
-    /// table it loads, stopping once one no longer holds, since no retry could satisfy it.
+    /// table it loads, if that table is newer than the one the conflicting commit was based
+    /// on, stopping once one no longer holds, since no retry could satisfy it.
     /// They take precedence over any requirement another action in the same transaction
     /// derives for the same value.
     pub fn assert_requirements(
