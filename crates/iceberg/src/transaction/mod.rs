@@ -65,7 +65,7 @@ mod update_statistics;
 mod upgrade_format_version;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
@@ -250,11 +250,11 @@ impl Transaction {
 
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
-        let conflicted_base_ms = AtomicI64::new(i64::MAX);
-        let conflicted_base_ms = &conflicted_base_ms;
+        let conflicted = AtomicBool::new(false);
+        let conflicted = &conflicted;
 
         (|mut tx: Transaction| async move {
-            let result = tx.do_commit(catalog, conflicted_base_ms).await;
+            let result = tx.do_commit(catalog, conflicted).await;
             (tx, result)
         })
         .retry(backoff)
@@ -278,14 +278,9 @@ impl Transaction {
             .build())
     }
 
-    /// One try of [`Self::commit`]. `conflicted_base_ms` holds the `last-updated-ms` of the
-    /// base whose commit the catalog last answered with a conflict, or `i64::MAX` while it
-    /// hasn't.
-    async fn do_commit(
-        &mut self,
-        catalog: &dyn Catalog,
-        conflicted_base_ms: &AtomicI64,
-    ) -> Result<Table> {
+    /// One try of [`Self::commit`]. `conflicted` records whether the catalog has answered an
+    /// earlier try with a commit conflict.
+    async fn do_commit(&mut self, catalog: &dyn Catalog, conflicted: &AtomicBool) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
         if self.table.metadata() != refreshed.metadata()
@@ -315,11 +310,10 @@ impl Transaction {
         // A pinned requirement holds the catalog to a fixed value, so re-applying the actions
         // to a newer base, as a retry does, can't satisfy it once it fails. On a retry, check
         // it against the table just loaded from the catalog, not the in-memory base it may
-        // deliberately differ from, and stop if it no longer holds. The check runs only once
-        // the catalog has answered a commit with a conflict, and only on a load newer than the
-        // base of that commit: a load that lags the catalog is left to the catalog, which
-        // checks the pins itself, so it can't fail a commit the catalog would accept.
-        if refreshed.metadata().last_updated_ms() > conflicted_base_ms.load(Ordering::Relaxed) {
+        // deliberately differ from, and stop if it no longer holds. Until the catalog has
+        // answered a commit with a conflict, the pins are left to the catalog alone, so a
+        // load that lags the catalog can't fail a commit it would accept.
+        if conflicted.load(Ordering::Relaxed) {
             for requirement in &pinned_requirements {
                 requirement.check(Some(refreshed.metadata())).map_err(|e| {
                     Error::new(
@@ -341,10 +335,9 @@ impl Transaction {
             ))
             .build();
 
-        let base_ms = self.table.metadata().last_updated_ms();
         let result = catalog.update_table(table_commit).await.inspect_err(|e| {
             if e.kind() == ErrorKind::CatalogCommitConflicts {
-                conflicted_base_ms.store(base_ms, Ordering::Relaxed);
+                conflicted.store(true, Ordering::Relaxed);
             }
         })?;
         Ok(self
@@ -715,14 +708,6 @@ mod tests {
             .unwrap()
     }
 
-    /// `make_v2_minimal_table`, last updated `delta_ms` later.
-    fn make_v2_minimal_table_updated(delta_ms: i64) -> Table {
-        let table = make_v2_minimal_table();
-        let mut metadata = table.metadata().clone();
-        metadata.last_updated_ms += delta_ms;
-        table.with_metadata(Arc::new(metadata)).unwrap()
-    }
-
     /// A conflict the catalog answers the commit with.
     fn commit_conflict() -> Error {
         Error::new(ErrorKind::CatalogCommitConflicts, "Commit conflict").with_retryable(true)
@@ -738,17 +723,12 @@ mod tests {
         let tx = create_pinned_overwrite(&table, Some(stale_pin));
 
         // The first try goes to the catalog even though the table it loaded fails the pin;
-        // after the catalog's conflict, the retry loads a newer table, finds the pin fails
-        // and sends nothing.
+        // after the catalog's conflict, the retry finds the pin fails and sends nothing.
         let mut mock_catalog = MockCatalog::new();
-        let loads = AtomicU32::new(0);
         mock_catalog
             .expect_load_table()
             .times(2)
-            .returning_st(move |_| {
-                let delta_ms = i64::from(loads.fetch_add(1, Ordering::SeqCst));
-                Box::pin(async move { Ok(make_v2_minimal_table_updated(delta_ms)) })
-            });
+            .returning_st(|_| Box::pin(async move { Ok(make_v2_minimal_table()) }));
         mock_catalog
             .expect_update_table()
             .times(1)
@@ -790,42 +770,6 @@ mod tests {
             .times(1)
             .returning_st(|_| {
                 Box::pin(async move { UpdateTableResult::from_table(&make_v2_minimal_table()) })
-            });
-
-        assert!(tx.commit(&mock_catalog).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_commit_leaves_pins_to_the_catalog_on_a_load_that_lags_a_conflict() {
-        let table = make_v2_minimal_table();
-        let stale_pin = table
-            .metadata()
-            .current_snapshot_id()
-            .map_or(1, |id| id + 1);
-        let tx = create_pinned_overwrite(&table, Some(stale_pin));
-
-        // After the catalog's conflict, the retry loads a table older than the one the
-        // conflicting commit was based on; it fails the pin locally, but the commit still
-        // goes to the catalog.
-        let mut mock_catalog = MockCatalog::new();
-        let loads = AtomicU32::new(0);
-        mock_catalog
-            .expect_load_table()
-            .times(2)
-            .returning_st(move |_| {
-                let delta_ms = -i64::from(loads.fetch_add(1, Ordering::SeqCst));
-                Box::pin(async move { Ok(make_v2_minimal_table_updated(delta_ms)) })
-            });
-        let attempts = AtomicU32::new(0);
-        mock_catalog
-            .expect_update_table()
-            .times(2)
-            .returning_st(move |_| {
-                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Box::pin(async move { Err(commit_conflict()) })
-                } else {
-                    Box::pin(async move { UpdateTableResult::from_table(&make_v2_minimal_table()) })
-                }
             });
 
         assert!(tx.commit(&mock_catalog).await.is_ok());
