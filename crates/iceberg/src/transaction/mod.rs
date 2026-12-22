@@ -65,6 +65,7 @@ mod update_statistics;
 mod upgrade_format_version;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
@@ -249,14 +250,12 @@ impl Transaction {
 
         let backoff = Self::build_backoff(table_props)?;
         let tx = self;
-        let mut tried = false;
+        let conflicted = AtomicBool::new(false);
+        let conflicted = &conflicted;
 
-        (|mut tx: Transaction| {
-            let retrying = std::mem::replace(&mut tried, true);
-            async move {
-                let result = tx.do_commit(catalog, retrying).await;
-                (tx, result)
-            }
+        (|mut tx: Transaction| async move {
+            let result = tx.do_commit(catalog, conflicted).await;
+            (tx, result)
         })
         .retry(backoff)
         .sleep(tokio::time::sleep)
@@ -279,8 +278,9 @@ impl Transaction {
             .build())
     }
 
-    /// One try of [`Self::commit`]; `retrying` is false for the first.
-    async fn do_commit(&mut self, catalog: &dyn Catalog, retrying: bool) -> Result<Table> {
+    /// One try of [`Self::commit`]. `conflicted` records whether the catalog has answered an
+    /// earlier try with a commit conflict.
+    async fn do_commit(&mut self, catalog: &dyn Catalog, conflicted: &AtomicBool) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
         if self.table.metadata() != refreshed.metadata()
@@ -310,10 +310,10 @@ impl Transaction {
         // A pinned requirement holds the catalog to a fixed value, so re-applying the actions
         // to a newer base, as a retry does, can't satisfy it once it fails. On a retry, check
         // it against the table just loaded from the catalog, not the in-memory base it may
-        // deliberately differ from, and stop if it no longer holds. The first try is left to
-        // the catalog alone, so a load that lags the catalog can't fail a commit it would
-        // accept.
-        if retrying {
+        // deliberately differ from, and stop if it no longer holds. Until the catalog has
+        // answered a commit with a conflict, the pins are left to the catalog alone, so a
+        // load that lags the catalog can't fail a commit it would accept.
+        if conflicted.load(Ordering::Relaxed) {
             for requirement in &pinned_requirements {
                 requirement.check(Some(refreshed.metadata())).map_err(|e| {
                     Error::new(
@@ -335,7 +335,11 @@ impl Transaction {
             ))
             .build();
 
-        let result = catalog.update_table(table_commit).await?;
+        let result = catalog.update_table(table_commit).await.inspect_err(|e| {
+            if e.kind() == ErrorKind::CatalogCommitConflicts {
+                conflicted.store(true, Ordering::Relaxed);
+            }
+        })?;
         Ok(self
             .table
             .clone()
@@ -734,6 +738,41 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
         assert!(!err.retryable());
         assert!(err.message().contains("pinned requirement no longer holds"));
+    }
+
+    #[tokio::test]
+    async fn test_commit_leaves_pins_to_the_catalog_until_it_reports_a_conflict() {
+        let table = make_v2_minimal_table();
+        let stale_pin = table
+            .metadata()
+            .current_snapshot_id()
+            .map_or(1, |id| id + 1);
+        let tx = create_pinned_overwrite(&table, Some(stale_pin));
+
+        // The first load fails with a retryable error, so no commit was sent; the second
+        // load fails the pin locally, but the commit still goes to the catalog.
+        let mut mock_catalog = MockCatalog::new();
+        let loads = AtomicU32::new(0);
+        mock_catalog
+            .expect_load_table()
+            .times(2)
+            .returning_st(move |_| {
+                if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::pin(async move {
+                        Err(Error::new(ErrorKind::Unexpected, "Load failed").with_retryable(true))
+                    })
+                } else {
+                    Box::pin(async move { Ok(make_v2_minimal_table()) })
+                }
+            });
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(|_| {
+                Box::pin(async move { UpdateTableResult::from_table(&make_v2_minimal_table()) })
+            });
+
+        assert!(tx.commit(&mock_catalog).await.is_ok());
     }
 
     #[tokio::test]
